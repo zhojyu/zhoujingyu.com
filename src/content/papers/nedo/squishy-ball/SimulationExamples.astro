@@ -2,9 +2,9 @@
 import SquishyBallDemo from "./SquishyBallDemo.astro";
 
 const scenes = [
-    { scene: "ball", id: "squishy-ball-heading", label: "Squishy Ball" },
-    { scene: "cloth", id: "layered-cloth", label: "Cloth Sphere" },
     { scene: "manipulation", id: "manipulation", label: "Manipulation" },
+    { scene: "cloth", id: "layered-cloth", label: "Cloth Sphere" },
+    { scene: "ball", id: "squishy-ball-heading", label: "Squishy Ball" },
 ] as const;
 ---
 
@@ -37,6 +37,15 @@ const scenes = [
         ))
     }
 </section>
+
+<!-- Apply ?fullscreen before first paint so shared links open straight into the demo. -->
+<script is:inline>
+    if (new URLSearchParams(location.search).has("fullscreen")) {
+        for (const s of document.querySelectorAll("[data-simulation-examples]"))
+            s.setAttribute("data-fullscreen", "");
+        document.documentElement.classList.add("nedo-demo-fullscreen");
+    }
+</script>
 
 <script>
     import { mountSquishyBallDemo } from "./controller";
@@ -114,6 +123,43 @@ const scenes = [
                 tabs[next].focus();
             });
         });
+        // Full screen is a viewport-filling layout driven by ?fullscreen, so the
+        // URL alone reproduces it. The button also asks for native full screen.
+        const isFull = () => gallery.hasAttribute("data-fullscreen");
+        function setFull(on: boolean) {
+            if (on === isFull()) return;
+            gallery.toggleAttribute("data-fullscreen", on);
+            document.documentElement.classList.toggle(
+                "nedo-demo-fullscreen",
+                on,
+            );
+            const url = new URL(location.href);
+            url.searchParams.delete("fullscreen");
+            const rest = url.searchParams.toString();
+            url.search = on ? "?fullscreen" + (rest ? "&" + rest : "") : rest;
+            history.replaceState(history.state, "", url);
+            if (on) {
+                gallery.requestFullscreen?.().catch(() => {});
+            } else {
+                if (document.fullscreenElement === gallery)
+                    document.exitFullscreen().catch(() => {});
+                gallery.scrollIntoView({ block: "nearest" });
+            }
+        }
+        gallery.addEventListener("click", (event) => {
+            const target = event.target as Element;
+            if (target.closest("[data-action='fullscreen']")) setFull(!isFull());
+        });
+        let wasNative = false;
+        document.addEventListener("fullscreenchange", () => {
+            const native = document.fullscreenElement === gallery;
+            if (wasNative && !native) setFull(false);
+            wasNative = native;
+        });
+        window.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && isFull() && !document.fullscreenElement)
+                setFull(false);
+        });
         window.addEventListener("hashchange", () => {
             const index = hashIndex();
             if (index >= 0) select(index);
@@ -170,6 +216,34 @@ const scenes = [
         position: absolute;
         inset: auto 0 0;
         border-bottom: 2px solid currentColor;
+    }
+    section[data-fullscreen] {
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        display: flex;
+        flex-direction: column;
+        box-sizing: border-box;
+        width: auto;
+        height: 100dvh;
+        margin: 0;
+        padding: 0.25rem 0.75rem 0.75rem;
+        overflow: auto;
+        background: var(--bg);
+    }
+    section[data-fullscreen] h2 {
+        display: none;
+    }
+    section[data-fullscreen] .scene-tabs {
+        flex: none;
+    }
+    section[data-fullscreen] [role="tabpanel"]:not([hidden]) {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+    }
+    :global(html.nedo-demo-fullscreen) {
+        overflow: hidden;
     }
     [role="tab"]:focus-visible {
         outline: 2px solid var(--focus-ring);

@@ -444,7 +444,9 @@ export function mountSquishyBallDemo({
                 emaStepsPerSec > 0
                     ? `${emaStepsPerSec.toFixed(1)} steps/s`
                     : `${emaMsPerIter.toFixed(1)} ms/it`;
-            hudPerf.textContent = sps;
+            // Frame time: GPU wall time to solve one simulation time step.
+            const frameMs = emaMsPerIter * solver.params.iterations;
+            hudPerf.textContent = `${sps} · ${frameMs.toFixed(frameMs < 10 ? 2 : 1)} ms/frame`;
         }
         const vtStr =
             d.vtPairs >= 1000

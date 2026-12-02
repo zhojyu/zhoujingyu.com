@@ -128,6 +128,17 @@ const manipDefaultRes = "3k";
                                 Reset view
                             </button>
                         </div>
+                        <div class="hud-icon-group">
+                            <button
+                                type="button"
+                                class="hud-icon-btn hud-icon-reset"
+                                data-action="fullscreen"
+                                title="Toggle full screen (the address bar link reopens it)"
+                            >
+                                <span class="fs-enter">Full screen</span>
+                                <span class="fs-exit">Exit full screen</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
 
@@ -397,6 +408,35 @@ const manipDefaultRes = "3k";
         .squishy-stage {
             aspect-ratio: 16 / 10;
         }
+    }
+
+    .fs-exit,
+    :global([data-fullscreen]) .fs-enter {
+        display: none;
+    }
+
+    :global([data-fullscreen]) .fs-exit {
+        display: inline;
+    }
+
+    :global([data-fullscreen]) .squishy-figure,
+    :global([data-fullscreen]) .squishy-card {
+        display: flex;
+        flex: 1;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+    }
+
+    :global([data-fullscreen]) .squishy-stage {
+        flex: 1;
+        aspect-ratio: auto;
+        min-height: 12rem;
+        max-height: none;
+    }
+
+    :global([data-fullscreen]) .squishy-figure figcaption {
+        display: none;
     }
 
     .squishy-canvas {

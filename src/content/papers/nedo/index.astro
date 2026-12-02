@@ -27,6 +27,7 @@ import breakingIpc from "./comparison/street_ipc.png";
 import breakingNedo5 from "./comparison/street_leco5.png";
 import breakingNedo20 from "./comparison/street_leco20.png";
 import nedoVideo from "./nedo.mp4?url";
+import nedoPaper from "./nedo.pdf?url";
 import nedoPoster from "./nedo-poster.webp";
 import kickVideo from "./showcase/kick.mp4?url";
 import kickPoster from "./kick-poster.webp";
@@ -822,9 +823,7 @@ const resolvedShowcaseSections = await Promise.all(
                     <sup>*</sup> Equal contribution · <sup>†</sup> Corresponding authors
                 </p>
                 <div class="paper-resources">
-                    <button type="button" disabled title="Coming soon"
-                        >Paper</button
-                    >
+                    <a href={nedoPaper} target="_blank" rel="noopener">Paper</a>
                     <button type="button" disabled title="Coming soon"
                         >Code</button
                     >
@@ -1503,6 +1502,7 @@ const resolvedShowcaseSections = await Promise.all(
         margin-top: 1rem;
     }
 
+    .paper-resources a,
     .paper-resources button {
         border: 1px solid var(--border-strong);
         border-radius: 999px;
@@ -1510,6 +1510,15 @@ const resolvedShowcaseSections = await Promise.all(
         padding: 0.4rem 1rem;
         color: var(--text-dim);
         font: inherit;
+    }
+
+    .paper-resources a {
+        color: var(--text-strong);
+        text-decoration: none;
+    }
+
+    .paper-resources a:hover {
+        border-color: var(--text-strong);
     }
 
     .paper-resources button:disabled {
