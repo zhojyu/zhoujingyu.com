@@ -3,7 +3,7 @@ import { Image, getImage } from "astro:assets";
 import type { ImageMetadata } from "astro";
 import BaseHead from "../../../components/BaseHead.astro";
 import { SITE_TITLE } from "../../../consts";
-import SimulationExamples from "./squishy-ball/SimulationExamples.astro";
+import SimulationExamples from "./simulation/SimulationExamples.astro";
 import teaser from "./teaser.webp";
 import residual from "./residual.png";
 import twoLayersCc30 from "./comparison/00396_cc30.png";
@@ -26,9 +26,6 @@ import breakingVbd20 from "./comparison/street_vbd20.png";
 import breakingIpc from "./comparison/street_ipc.png";
 import breakingNedo5 from "./comparison/street_leco5.png";
 import breakingNedo20 from "./comparison/street_leco20.png";
-import nedoVideo from "./nedo.mp4?url";
-import nedoPaper from "./nedo.pdf?url";
-import nedoPoster from "./nedo-poster.webp";
 import kickVideo from "./showcase/kick.mp4?url";
 import kickPoster from "./kick-poster.webp";
 import frankaVideo from "./showcase/franka.mp4?url";
@@ -750,19 +747,12 @@ const authors = [
     },
 ];
 
-const showAbstract = false;
 const abstractParagraphs = [
     "We introduce Neural Deformable Optimizer (NeDO), a learned iterative solver for cloth simulation. It is capable of iteratively minimizing the incremental potential of implicit Euler, so numerical techniques such as penetration truncation can be interleaved with the learned iterations to achieve robust and penetration-free simulation.",
     // NeDO is built on a graph neural network that takes the simplest information, the current and previous gradients of the potential and the previous update, and outputs the vertex position update of one optimization step.
     "NeDO is trained fully unsupervised, without a teacher solver or simulation data: the incremental potential itself is the training loss. Compared with traditional numerical solvers, NeDO reaches a residual two orders of magnitude lower than VBD and four orders lower than Newton in the same wall-clock time, and runs faster than real-time on a two-layer outfit with 45K triangles on a single commodity GPU. In our tests, NeDO is also far less sensitive than traditional solvers to high mesh resolution, stiffness ratio, and mass ratio, and is stable under extreme deformation. Unlike learned one-shot simulators, which cannot be iterated to convergence and accumulate hundreds to thousands of intersections per frame, NeDO completes the same sequences with zero intersections. Since every iterate is an ordinary optimization state, more iterations buy more accuracy: a small budget runs fast, and a sufficient budget reaches numerical convergence.",
     "With only around 110K parameters, NeDO is trained only on a small amount of single-layer garment data, and takes less than 2 hours on a single commodity GPU to converge. NeDO generalizes to multi-layer garments and diverse unseen scenarios, including new energy formulations, volumetric objects and robotic manipulation tasks, while remaining penetration-free.",
 ];
-const mainPoster = await getImage({
-    src: nedoPoster,
-    width: Math.min(nedoPoster.width, 1280),
-    format: "webp",
-    layout: "none",
-});
 
 const resolvedShowcaseSections = await Promise.all(
     showcaseSections.map(async (section) => ({
@@ -789,9 +779,7 @@ const resolvedShowcaseSections = await Promise.all(
         <BaseHead
             title={`Neural Deformable Optimizer — ${SITE_TITLE}`}
             cover={teaser}
-            description={showAbstract
-                ? abstractParagraphs.join(" ")
-                : "Project page for Neural Deformable Optimizer (NeDO)."}
+            description={abstractParagraphs.join(" ")}
         />
     </head>
     <body>
@@ -823,7 +811,7 @@ const resolvedShowcaseSections = await Promise.all(
                     <sup>*</sup> Equal contribution · <sup>†</sup> Corresponding authors
                 </p>
                 <div class="paper-resources">
-                    <a href={nedoPaper} target="_blank" rel="noopener">Paper</a>
+                    <a href="/nedo.pdf" target="_blank" rel="noopener">Paper</a>
                     <button type="button" disabled title="Coming soon"
                         >Code</button
                     >
@@ -850,16 +838,14 @@ const resolvedShowcaseSections = await Promise.all(
                 </figcaption>
             </figure>
             <figure>
-                <video
+                <iframe
                     class="main-video"
-                    src={nedoVideo}
-                    poster={mainPoster.src}
-                    aria-label="Neural Deformable Optimizer video"
-                    width="1920"
-                    height="1080"
-                    controls
-                    playsinline
-                    preload="metadata"></video>
+                    src="https://www.youtube.com/embed/L8yE6wU7ZVw"
+                    title="Neural Deformable Optimizer video"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    referrerpolicy="strict-origin-when-cross-origin"
+                    loading="lazy"
+                    allowfullscreen></iframe>
                 <figcaption>
                     <strong>Overview of NeDO.</strong> Trained unsupervised on single-layer
                     garments, NeDO generalizes without retraining to multi-layer outfits,
@@ -867,16 +853,10 @@ const resolvedShowcaseSections = await Promise.all(
                     and topological changes while remaining penetration-free.
                 </figcaption>
             </figure>
-            {
-                showAbstract && (
-                    <section>
-                        <h2 class="abstract-heading">Abstract</h2>
-                        {abstractParagraphs.map((paragraph) => (
-                            <p>{paragraph}</p>
-                        ))}
-                    </section>
-                )
-            }
+            <section>
+                <h2 class="abstract-heading">Abstract</h2>
+                {abstractParagraphs.map((paragraph) => <p>{paragraph}</p>)}
+            </section>
             <SimulationExamples />
             <section class="wide-section">
                 <h2>Convergence Comparison</h2>
@@ -1551,6 +1531,8 @@ const resolvedShowcaseSections = await Promise.all(
     }
 
     .main-video {
+        display: block;
+        border: 0;
         aspect-ratio: 16 / 9;
     }
 

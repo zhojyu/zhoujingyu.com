@@ -11,13 +11,15 @@ import {
     type WeightsAsset,
 } from "./assets";
 import {
-    GROUND_SIDE,
-    GROUND_THICKNESS,
+    CLOTH_GROUND_SIDE,
+    CLOTH_GROUND_THICKNESS,
+    isShellScene,
+    type SimScene,
     SPHERE_RADIUS,
     SPIN_DURATION,
     SPIN_START,
     sphereAngle,
-} from "./cloth-scene";
+} from "./scenes";
 import {
     getSolverPipelines,
     type SimulationMesh,
@@ -25,7 +27,6 @@ import {
 } from "./gpu-context";
 import { orderSurfacePrimitives } from "./mesh";
 import { CLUSTER_BYTES, PRIMITIVES_PER_CLUSTER } from "./shaders/collision";
-import type { SimScene } from "./shaders/physics";
 
 export type DampingPreset = "off" | "minimal" | "low" | "medium" | "high";
 
@@ -110,7 +111,7 @@ function makeBuffer(
     return buf;
 }
 
-export class SquishyBallSolver {
+export class NedoSolver {
     private readonly maxVtPairs: number;
     private readonly maxEePairs: number;
     readonly device: GPUDevice;
@@ -150,6 +151,11 @@ export class SquishyBallSolver {
     private readonly uniformAB = new ArrayBuffer(176);
     private readonly uniformU32 = new Uint32Array(this.uniformAB);
     private readonly uniformF32 = new Float32Array(this.uniformAB);
+    private readonly grabTargetView = new Float32Array(
+        this.uniformAB,
+        32 * 4,
+        3,
+    );
     private readonly topoUniformBuf: GPUBuffer;
     private readonly scalarsBuf: GPUBuffer;
     private readonly scalarsReadBuf: GPUBuffer;
@@ -207,9 +213,9 @@ export class SquishyBallSolver {
     private readonly bgDampVelocity: GPUBindGroup;
     private readonly bgElasticity: GPUBindGroup;
     private readonly bgMeasureStep: GPUBindGroup;
-    private readonly bgClothVT: GPUBindGroup;
-    private readonly bgClothEE: GPUBindGroup;
-    private readonly bgTetClothGather: GPUBindGroup;
+    private readonly bgContactVT: GPUBindGroup;
+    private readonly bgContactEE: GPUBindGroup;
+    private readonly bgGatherGrad: GPUBindGroup;
     private readonly bgVertexEnergy: GPUBindGroup;
 
     private readonly bgRefitPos: GPUBindGroup;
@@ -253,23 +259,11 @@ export class SquishyBallSolver {
         mesh: SimulationMesh,
         weights: WeightsAsset,
         params: Partial<SimParams> = {},
-    ): Promise<SquishyBallSolver> {
-        const scene: SimScene =
-            "table" in mesh
-                ? "manipulation"
-                : "sphere" in mesh
-                  ? "cloth"
-                  : "ball";
+    ): Promise<NedoSolver> {
+        const scene = mesh.scene;
         const useF16 = device.features.has("shader-f16");
         const pipelines = await getSolverPipelines(device, scene, useF16);
-        return new SquishyBallSolver(
-            device,
-            mesh,
-            weights,
-            scene,
-            pipelines,
-            params,
-        );
+        return new NedoSolver(device, mesh, weights, scene, pipelines, params);
     }
 
     private constructor(
@@ -756,7 +750,7 @@ export class SquishyBallSolver {
         }
         this.bgMeasureStep = bg(p.pMeasureStep, 0, measureEntries);
 
-        this.bgClothVT = bg(p.pClothVT, 0, [
+        this.bgContactVT = bg(p.pContactVT, 0, [
             [0, this.uniformBuf],
             [1, this.scalarsBuf],
             [2, this.candidateBuf],
@@ -767,7 +761,7 @@ export class SquishyBallSolver {
             [7, this.contactHeadsBuf],
             [8, contactContributions],
         ]);
-        this.bgClothEE = bg(p.pClothEE, 0, [
+        this.bgContactEE = bg(p.pContactEE, 0, [
             [0, this.uniformBuf],
             [1, this.scalarsBuf],
             [2, this.candidateBuf],
@@ -778,7 +772,7 @@ export class SquishyBallSolver {
             [7, this.contactHeadsBuf],
             [8, contactContributions],
         ]);
-        this.bgTetClothGather = bg(p.pTetClothGather, 0, [
+        this.bgGatherGrad = bg(p.pGatherGrad, 0, [
             [0, this.uniformBuf],
             [1, this.cornerGradBuf],
             [2, this.elementRowPtrBuf],
@@ -986,7 +980,7 @@ export class SquishyBallSolver {
         const lamLin =
             (p.youngModulus * p.poissonRatio) /
             ((1.0 + p.poissonRatio) * (1.0 - 2.0 * p.poissonRatio));
-        const isShell = "shell" in m;
+        const isShell = isShellScene(this.scene);
         const manip = this.scene === "manipulation";
         const mu = manip ? 25 : isShell ? 20 : muLin;
         const lam = manip ? 65 : isShell ? 60 : lamLin + muLin;
@@ -1038,8 +1032,8 @@ export class SquishyBallSolver {
         f32[23] = datRadius;
 
         f32[24] = 1.0e-5; // edge_parallel_epsilon
-        f32[25] = isShell ? GROUND_SIDE / 2 : 1.5;
-        f32[26] = isShell ? GROUND_THICKNESS / 2 : 0.25;
+        f32[25] = isShell ? CLOTH_GROUND_SIDE / 2 : 1.5;
+        f32[26] = isShell ? CLOTH_GROUND_THICKNESS / 2 : 0.25;
         f32[27] = f32[25];
 
         u32[28] = this.grab.active ? this.grab.vertex : 0xffffffff;
@@ -1094,13 +1088,36 @@ export class SquishyBallSolver {
         this.device.queue.writeBuffer(this.uniformBuf, 0, this.uniformAB);
     }
 
+    /** Fast partial upload of grab target xyz (12 bytes at offset 128). */
+    setGrabTarget(x: number, y: number, z: number): void {
+        this.grab.target[0] = x;
+        this.grab.target[1] = y;
+        this.grab.target[2] = z;
+        this.grabTargetView[0] = x;
+        this.grabTargetView[1] = y;
+        this.grabTargetView[2] = z;
+        this.device.queue.writeBuffer(
+            this.uniformBuf,
+            128,
+            this.grabTargetView,
+        );
+    }
+
     reset(): void {
         this.positionVersion++;
         this.resetGeneration++;
         this.stepCount = 0;
         this.phase = "idle";
         this.iterIndex = 0;
-        this.lastSphereTurn = 0;
+        if (this.lastSphereTurn !== 0) {
+            this.lastSphereTurn = 0;
+            this.sphereTurnBuf[0] = 0;
+            this.device.queue.writeBuffer(
+                this.uniformBuf,
+                140,
+                this.sphereTurnBuf,
+            );
+        }
 
         const q = this.device.queue;
         const N = this.mesh.vertexCount;
@@ -1210,17 +1227,17 @@ export class SquishyBallSolver {
         pass.dispatchWorkgroups(this.wgElastic64);
 
         // 2. Record active VT and directed EE contributions compactly.
-        pass.setPipeline(p.pClothVT);
-        pass.setBindGroup(0, this.bgClothVT);
+        pass.setPipeline(p.pContactVT);
+        pass.setBindGroup(0, this.bgContactVT);
         pass.dispatchWorkgroupsIndirect(ind, SLOT_VT_PAIRS);
 
-        pass.setPipeline(p.pClothEE);
-        pass.setBindGroup(0, this.bgClothEE);
+        pass.setPipeline(p.pContactEE);
+        pass.setBindGroup(0, this.bgContactEE);
         pass.dispatchWorkgroupsIndirect(ind, SLOT_EE_PAIRS);
 
         // 3. Gather material and contact gradients, clearing each vertex's list head.
-        pass.setPipeline(p.pTetClothGather);
-        pass.setBindGroup(0, this.bgTetClothGather);
+        pass.setPipeline(p.pGatherGrad);
+        pass.setBindGroup(0, this.bgGatherGrad);
         pass.dispatchWorkgroups(this.wgVerts64);
 
         // 4. Add inertia + gravity + body contact/friction + optional grab force -> grad + partial RMS
@@ -1377,13 +1394,16 @@ export class SquishyBallSolver {
 
             const remaining = this.targetIterations - this.iterIndex;
             const itersNow = Math.min(budget, remaining);
-            const finishesStep = this.iterIndex + itersNow >= this.targetIterations;
+            const finishesStep =
+                this.iterIndex + itersNow >= this.targetIterations;
             // Only sample diagnostics on the final step of the batch
             const willStopAfterStep =
                 stepsCompleted + 1 >= maxSteps ||
-                budget - itersNow < Math.max(1, Math.round(this.params.iterations)) ||
+                budget - itersNow <
+                    Math.max(1, Math.round(this.params.iterations)) ||
                 this.needsPerStepUniform;
-            const sampleThisStep = canSample && finishesStep && willStopAfterStep;
+            const sampleThisStep =
+                canSample && finishesStep && willStopAfterStep;
 
             for (let k = 0; k < itersNow; k++) {
                 this.encodeOneNeDOIteration(pass);

@@ -3,9 +3,10 @@
 // pipelines, 9D weights, and built scene meshes across tabs.
 
 import { loadMeshAsset, loadWeightsAsset, type WeightsAsset } from "./assets";
-import { buildLayeredCloth } from "./cloth-mesh";
 import { loadManipulation } from "./manipulation";
 import { buildTetMesh, type BuiltTetMesh } from "./mesh";
+import { isShellScene, type SimScene } from "./scenes";
+import { buildLayeredCloth } from "./shell-mesh";
 import {
     COLLISION_CONTROL_WGSL,
     QUERY_CONTACTS_WGSL,
@@ -22,14 +23,13 @@ import {
     networkShader,
 } from "./shaders/nn";
 import {
-    CLOTH_ENERGY_WGSL,
     DAMP_VELOCITY_WGSL,
+    SELF_CONTACT_WGSL,
     TET_ELASTICITY_WGSL,
     VERTEX_ENERGY_WGSL,
     VERTEX_GATHER_WGSL,
     measureStepShader,
     prepareFinishShader,
-    type SimScene,
 } from "./shaders/physics";
 import { SCENE_RENDER_WGSL, SURFACE_NORMALS_WGSL } from "./shaders/render";
 import { SHELL_ELASTICITY_WGSL } from "./shaders/shell";
@@ -52,9 +52,9 @@ export interface SolverPipelines {
     pDampVelocity: GPUComputePipeline;
     pElasticity: GPUComputePipeline;
     pMeasureStep: GPUComputePipeline;
-    pClothVT: GPUComputePipeline;
-    pClothEE: GPUComputePipeline;
-    pTetClothGather: GPUComputePipeline;
+    pContactVT: GPUComputePipeline;
+    pContactEE: GPUComputePipeline;
+    pGatherGrad: GPUComputePipeline;
     pVertexEnergy: GPUComputePipeline;
     pRefit: GPUComputePipeline;
     pUpdatePairs: GPUComputePipeline;
@@ -93,14 +93,29 @@ type CommonSolverPipelines = Omit<
 >;
 
 let sharedContextPromise: Promise<SharedGPUContext> | null = null;
-const commonSolverCache = new WeakMap<GPUDevice, Promise<CommonSolverPipelines>>();
+const commonSolverCache = new WeakMap<
+    GPUDevice,
+    Promise<CommonSolverPipelines>
+>();
 const prepFinishCache = new WeakMap<
     GPUDevice,
-    Map<SimScene, Promise<{ pPrepareStep: GPUComputePipeline; pFinishStep: GPUComputePipeline }>>
+    Map<
+        SimScene,
+        Promise<{
+            pPrepareStep: GPUComputePipeline;
+            pFinishStep: GPUComputePipeline;
+        }>
+    >
 >();
 const elasticityCache = new WeakMap<
     GPUDevice,
-    Map<boolean, Promise<{ pElasticity: GPUComputePipeline; pMeasureStep: GPUComputePipeline }>>
+    Map<
+        boolean,
+        Promise<{
+            pElasticity: GPUComputePipeline;
+            pMeasureStep: GPUComputePipeline;
+        }>
+    >
 >();
 const renderPipelineCache = new WeakMap<GPUDevice, Promise<RenderPipelines>>();
 
@@ -139,14 +154,7 @@ export function getSharedGPUContext(): Promise<SharedGPUContext> {
             });
             const format = navigator.gpu.getPreferredCanvasFormat();
 
-            (
-                device as unknown as {
-                    addEventListener(
-                        type: string,
-                        cb: (ev: { error?: { message?: string } }) => void,
-                    ): void;
-                }
-            ).addEventListener("uncapturederror", (ev) => {
+            device.addEventListener("uncapturederror", (ev) => {
                 console.error(
                     "[NeDO WebGPU Runtime Error]",
                     ev.error?.message ?? ev,
@@ -181,7 +189,7 @@ function getCommonSolverPipelines(
                 compute: { module, entryPoint },
             });
 
-        const mCloth = mod("cloth_energy", CLOTH_ENERGY_WGSL);
+        const mContact = mod("self_contact", SELF_CONTACT_WGSL);
         const mDampVel = mod("damp_velocity", DAMP_VELOCITY_WGSL);
         const mGather = mod("vertex_gather", VERTEX_GATHER_WGSL);
         const mVertEnergy = mod("vertex_energy", VERTEX_ENERGY_WGSL);
@@ -210,10 +218,10 @@ function getCommonSolverPipelines(
         const mNnProp = mod("nn_propose", NN_STEP_UTIL_WGSL);
 
         cached = Promise.all([
-            pipe(mCloth, "cloth_energy_vt"),
-            pipe(mCloth, "cloth_energy_ee"),
+            pipe(mContact, "self_contact_vt"),
+            pipe(mContact, "self_contact_ee"),
             pipe(mDampVel, "damp_velocity"),
-            pipe(mGather, "tet_and_cloth_gather"),
+            pipe(mGather, "gather_gradients"),
             pipe(mVertEnergy, "vertex_energy_add"),
             pipe(mRefit, "refit_snapshot"),
             pipe(mCollCtrl, "update_pair_dispatch"),
@@ -235,10 +243,10 @@ function getCommonSolverPipelines(
             pipe(mNnProp, "nn_propose_dat_init"),
         ]).then(
             ([
-                pClothVT,
-                pClothEE,
+                pContactVT,
+                pContactEE,
                 pDampVelocity,
-                pTetClothGather,
+                pGatherGrad,
                 pVertexEnergy,
                 pRefit,
                 pUpdatePairs,
@@ -259,10 +267,10 @@ function getCommonSolverPipelines(
                 pNnScale,
                 pNnPropose,
             ]) => ({
-                pClothVT,
-                pClothEE,
+                pContactVT,
+                pContactEE,
                 pDampVelocity,
-                pTetClothGather,
+                pGatherGrad,
                 pVertexEnergy,
                 pRefit,
                 pUpdatePairs,
@@ -294,7 +302,7 @@ export async function getSolverPipelines(
     scene: SimScene,
     useF16: boolean,
 ): Promise<SolverPipelines> {
-    const isShell = scene !== "ball";
+    const isShell = isShellScene(scene);
 
     let pfMap = prepFinishCache.get(device);
     if (!pfMap) {
@@ -391,7 +399,16 @@ export function getRenderPipelines(
                 { format: "float32x3", offset: 12, shaderLocation: 1 },
             ],
         };
-        const shadowDesc = (cullMode: "none" | "back"): GPURenderPipelineDescriptor => ({
+        const restPosNormalLayout = {
+            arrayStride: 24,
+            attributes: [
+                { format: "float32x3", offset: 0, shaderLocation: 2 },
+                { format: "float32x3", offset: 12, shaderLocation: 3 },
+            ],
+        };
+        const shadowDesc = (
+            cullMode: "none" | "back",
+        ): GPURenderPipelineDescriptor => ({
             label: `shadow_${cullMode}`,
             layout: "auto",
             vertex: {
@@ -419,17 +436,19 @@ export function getRenderPipelines(
                 depthBiasSlopeScale: 2,
             },
         });
-        const surfaceDesc = (cullMode: "none" | "back"): GPURenderPipelineDescriptor => ({
+        const surfaceDesc = (
+            cullMode: "none" | "back",
+        ): GPURenderPipelineDescriptor => ({
             label: `surface_${cullMode}`,
             layout: "auto",
             vertex: {
                 module: sceneMod,
-                entryPoint: "ball_vs",
-                buffers: [posNormalLayout],
+                entryPoint: "surface_vs",
+                buffers: [posNormalLayout, restPosNormalLayout],
             },
             fragment: {
                 module: sceneMod,
-                entryPoint: "ball_fs",
+                entryPoint: "surface_fs",
                 targets: [{ format }],
             },
             primitive: { topology: "triangle-list", cullMode },
@@ -445,12 +464,18 @@ export function getRenderPipelines(
             device.createComputePipelineAsync({
                 label: "compute_face_normals",
                 layout: "auto",
-                compute: { module: normMod, entryPoint: "compute_face_normals" },
+                compute: {
+                    module: normMod,
+                    entryPoint: "compute_face_normals",
+                },
             }),
             device.createComputePipelineAsync({
                 label: "gather_vertex_normals",
                 layout: "auto",
-                compute: { module: normMod, entryPoint: "gather_vertex_normals" },
+                compute: {
+                    module: normMod,
+                    entryPoint: "gather_vertex_normals",
+                },
             }),
             device.createRenderPipelineAsync(shadowDesc("none")),
             device.createRenderPipelineAsync(shadowDesc("back")),

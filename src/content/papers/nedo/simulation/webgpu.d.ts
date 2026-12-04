@@ -81,6 +81,10 @@ interface GPUDevice {
     createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
     pushErrorScope(filter: "validation" | "out-of-memory" | "internal"): void;
     popErrorScope(): Promise<{ message: string } | null>;
+    addEventListener(
+        type: "uncapturederror",
+        listener: (event: { error?: { message?: string } }) => void,
+    ): void;
 }
 
 interface GPUDeviceLostInfo {

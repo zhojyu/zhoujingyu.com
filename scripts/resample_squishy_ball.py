@@ -18,7 +18,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "NeDO-Squishy-Ball"
-OUTPUT = ROOT / "src/content/papers/nedo/squishy-ball/assets/ball_2k.nedo"
+OUTPUT = ROOT / "src/content/papers/nedo/simulation/assets/ball_2k.nedo"
 TET_FACES = [[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]]
 
 

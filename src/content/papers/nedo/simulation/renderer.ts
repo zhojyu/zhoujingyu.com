@@ -1,27 +1,22 @@
 // WebGPU 3D studio renderer for the NeDO simulations.
 // Renders directly from the solver's GPU position buffer (zero CPU vertex copies),
-// with GPU smooth normals, 1024x1024 PCF shadow mapping, 4x MSAA, back-face culling
-// for solid meshes, shared compiled pipelines, and zero per-frame JS heap allocations.
+// with GPU smooth normals, static rest-space attributes for cloth weave/knit shading,
+// 2048x2048 Vogel-disk PCF shadow mapping, 4x MSAA, back-face culling for solid meshes,
+// live GPU pull tether, shared compiled pipelines, and zero per-frame JS allocations.
 
-import { CLOTH_GRID, GROUND_SIDE, sphereAngle } from "./cloth-scene";
 import { getRenderPipelines, type RenderPipelines } from "./gpu-context";
-import type { SquishyBallSolver } from "./solver";
+import {
+    type CameraState,
+    CLOTH_GROUND_SIDE,
+    CLOTH_GRID,
+    isShellScene,
+    SCENE_CONFIGS,
+    sphereAngle,
+    TABLE_TOP_Y,
+} from "./scenes";
+import type { NedoSolver } from "./solver";
 
-export interface CameraState {
-    target: [number, number, number];
-    azimuth: number; // radians
-    elevation: number; // radians
-    distance: number; // meters
-    fovY: number; // radians
-}
-
-export const DEFAULT_CAMERA: CameraState = {
-    target: [0.0, 0.38, 0.0],
-    azimuth: Math.atan2(1.06, 1.72),
-    elevation: Math.asin(0.34 / Math.hypot(1.06, 0.34, 1.72)),
-    distance: Math.hypot(1.06, 0.34, 1.72),
-    fovY: (30.0 * Math.PI) / 180.0,
-};
+const SHADOW_MAP_SIZE = 2048;
 
 function mat4PerspectiveInto(
     out: Float32Array,
@@ -102,7 +97,11 @@ function mat4LookAtInto(
     out[15] = 1;
 }
 
-function mat4MulInto(out: Float32Array, a: Float32Array, b: Float32Array): void {
+function mat4MulInto(
+    out: Float32Array,
+    a: Float32Array,
+    b: Float32Array,
+): void {
     for (let col = 0; col < 4; col++) {
         const o = col * 4;
         const b0 = b[o],
@@ -117,21 +116,47 @@ function mat4MulInto(out: Float32Array, a: Float32Array, b: Float32Array): void 
 }
 
 function srgbToLinear(c: number): number {
-    return Math.pow(c, 2.2);
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
-// Precomputed linear palette constants
+// Precomputed linear palette constants matching the page light/dark surface tokens
 const THEME_LIGHT = {
     bgSrgb: [0.957, 0.945, 0.918] as const,
-    bgLin: [srgbToLinear(0.957), srgbToLinear(0.945), srgbToLinear(0.918)] as const,
-    gndLin: [srgbToLinear(0.875), srgbToLinear(0.878), srgbToLinear(0.886)] as const,
-    gridLin: [srgbToLinear(0.68), srgbToLinear(0.7), srgbToLinear(0.73), 0.42] as const,
+    bgLin: [
+        srgbToLinear(0.957),
+        srgbToLinear(0.945),
+        srgbToLinear(0.918),
+    ] as const,
+    gndLin: [
+        srgbToLinear(0.885),
+        srgbToLinear(0.882),
+        srgbToLinear(0.875),
+    ] as const,
+    gridLin: [
+        srgbToLinear(0.68),
+        srgbToLinear(0.69),
+        srgbToLinear(0.71),
+        0.38,
+    ] as const,
 };
 const THEME_DARK = {
     bgSrgb: [0.115, 0.117, 0.125] as const,
-    bgLin: [srgbToLinear(0.115), srgbToLinear(0.117), srgbToLinear(0.125)] as const,
-    gndLin: [srgbToLinear(0.165), srgbToLinear(0.168), srgbToLinear(0.18)] as const,
-    gridLin: [srgbToLinear(0.32), srgbToLinear(0.33), srgbToLinear(0.36), 0.35] as const,
+    bgLin: [
+        srgbToLinear(0.115),
+        srgbToLinear(0.117),
+        srgbToLinear(0.125),
+    ] as const,
+    gndLin: [
+        srgbToLinear(0.165),
+        srgbToLinear(0.168),
+        srgbToLinear(0.18),
+    ] as const,
+    gridLin: [
+        srgbToLinear(0.32),
+        srgbToLinear(0.33),
+        srgbToLinear(0.36),
+        0.34,
+    ] as const,
 };
 const BALL_LIN = [
     srgbToLinear(0.886),
@@ -205,11 +230,85 @@ function uploadStaticMesh(
     };
 }
 
-export class SquishyBallRenderer {
+/**
+ * Build a static interleaved [restPos.xyz, restNormal.xyz] vertex buffer for
+ * the simulated surface so material-space fabric coordinates stay locked to
+ * the mesh under arbitrary folding and stretching.
+ */
+function buildRestSurfaceVertices(solver: NedoSolver): Float32Array {
+    const {
+        restPositions,
+        surfaceIds,
+        surfaceFacesLocal,
+        surfaceVertexCount,
+        surfaceFaceCount,
+    } = solver.mesh;
+    const out = new Float32Array(surfaceVertexCount * 6);
+
+    for (let sv = 0; sv < surfaceVertexCount; sv++) {
+        const gv = surfaceIds[sv] * 3;
+        const vo = sv * 6;
+        out[vo] = restPositions[gv];
+        out[vo + 1] = restPositions[gv + 1];
+        out[vo + 2] = restPositions[gv + 2];
+    }
+
+    for (let f = 0; f < surfaceFaceCount; f++) {
+        const fo = f * 3;
+        const la = surfaceFacesLocal[fo];
+        const lb = surfaceFacesLocal[fo + 1];
+        const lc = surfaceFacesLocal[fo + 2];
+        const oa = la * 6;
+        const ob = lb * 6;
+        const oc = lc * 6;
+
+        const abx = out[ob] - out[oa];
+        const aby = out[ob + 1] - out[oa + 1];
+        const abz = out[ob + 2] - out[oa + 2];
+        const acx = out[oc] - out[oa];
+        const acy = out[oc + 1] - out[oa + 1];
+        const acz = out[oc + 2] - out[oa + 2];
+
+        const nx = aby * acz - abz * acy;
+        const ny = abz * acx - abx * acz;
+        const nz = abx * acy - aby * acx;
+
+        out[oa + 3] += nx;
+        out[oa + 4] += ny;
+        out[oa + 5] += nz;
+        out[ob + 3] += nx;
+        out[ob + 4] += ny;
+        out[ob + 5] += nz;
+        out[oc + 3] += nx;
+        out[oc + 4] += ny;
+        out[oc + 5] += nz;
+    }
+
+    for (let sv = 0; sv < surfaceVertexCount; sv++) {
+        const vo = sv * 6;
+        const nx = out[vo + 3];
+        const ny = out[vo + 4];
+        const nz = out[vo + 5];
+        const len = Math.hypot(nx, ny, nz);
+        if (len > 1e-12) {
+            out[vo + 3] = nx / len;
+            out[vo + 4] = ny / len;
+            out[vo + 5] = nz / len;
+        } else {
+            out[vo + 3] = 0;
+            out[vo + 4] = 1;
+            out[vo + 5] = 0;
+        }
+    }
+
+    return out;
+}
+
+export class SimulationRenderer {
     private readonly device: GPUDevice;
     private readonly context: GPUCanvasContext;
     private readonly format: GPUTextureFormat;
-    private readonly solver: SquishyBallSolver;
+    private readonly solver: NedoSolver;
     private readonly pipelines: RenderPipelines;
     private readonly isThinShell: boolean;
 
@@ -218,6 +317,7 @@ export class SquishyBallRenderer {
     private readonly normUniformBuf: GPUBuffer;
     private readonly faceNormalsBuf: GPUBuffer;
     private readonly renderVertsBuf: GPUBuffer;
+    private readonly restVertsBuf: GPUBuffer;
     private readonly renderUniformBuf: GPUBuffer;
 
     private readonly bgFaceNormals: GPUBindGroup;
@@ -247,27 +347,27 @@ export class SquishyBallRenderer {
     private readonly lightViewProj: Float32Array;
     private readonly lightDir: [number, number, number];
 
-    // Pre-allocated per-frame scratch buffers (zero GC churn at 60 FPS)
+    // Pre-allocated per-frame scratch buffers (zero GC churn at 60/120 FPS)
     private readonly viewMat = new Float32Array(16);
     private readonly projMat = new Float32Array(16);
     private readonly viewProjMat = new Float32Array(16);
-    private readonly ub = new Float32Array(68);
+    private readonly uniformAB = new ArrayBuffer(272);
+    private readonly ub = new Float32Array(this.uniformAB);
+    private readonly ubU32 = new Uint32Array(this.uniformAB);
     private readonly eyeScratch: [number, number, number] = [0, 0, 0];
-
-    grabAnchor: [number, number, number] = [0, 0, 0];
 
     static async create(
         canvas: HTMLCanvasElement,
-        solver: SquishyBallSolver,
+        solver: NedoSolver,
         format: GPUTextureFormat,
-    ): Promise<SquishyBallRenderer> {
+    ): Promise<SimulationRenderer> {
         const pipelines = await getRenderPipelines(solver.device, format);
-        return new SquishyBallRenderer(canvas, solver, format, pipelines);
+        return new SimulationRenderer(canvas, solver, format, pipelines);
     }
 
     private constructor(
         canvas: HTMLCanvasElement,
-        solver: SquishyBallSolver,
+        solver: NedoSolver,
         format: GPUTextureFormat,
         pipelines: RenderPipelines,
     ) {
@@ -275,12 +375,12 @@ export class SquishyBallRenderer {
         this.solver = solver;
         this.format = format;
         this.pipelines = pipelines;
-        this.isThinShell = "shell" in solver.mesh;
+        this.isThinShell = isShellScene(solver.scene);
 
-        if ("sphere" in solver.mesh) {
+        if (solver.mesh.scene === "cloth") {
             this.bodyMesh = uploadStaticMesh(this.device, solver.mesh.sphere);
             this.bodyInstance = 1;
-        } else if ("table" in solver.mesh) {
+        } else if (solver.mesh.scene === "manipulation") {
             this.bodyMesh = uploadStaticMesh(this.device, solver.mesh.table);
             this.bodyInstance = 2;
         } else {
@@ -326,6 +426,14 @@ export class SquishyBallRenderer {
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
         });
 
+        const restVerts = buildRestSurfaceVertices(solver);
+        this.restVertsBuf = this.device.createBuffer({
+            label: "restVerts",
+            size: restVerts.byteLength,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(this.restVertsBuf, 0, restVerts);
+
         this.bgFaceNormals = this.device.createBindGroup({
             layout: pipelines.pFaceNormals.getBindGroupLayout(0),
             entries: [
@@ -352,21 +460,23 @@ export class SquishyBallRenderer {
             ],
         });
 
-        // Directional shadow map centered on (0, 0.25, 0) for all 3 scenes
-        const lx = 1.5,
-            ly = 3.0,
-            lz = 2.0;
+        // Scene-tuned directional shadow map frustum for crisp fold & contact shadows
+        const sceneCfg = SCENE_CONFIGS[solver.scene];
+        const lx = 1.45,
+            ly = 3.1,
+            lz = 1.95;
         const lLen = Math.hypot(lx, ly, lz);
         this.lightDir = [lx / lLen, ly / lLen, lz / lLen];
         const lView = new Float32Array(16);
-        mat4LookAtInto(lView, [lx, ly, lz], [0, 0.25, 0]);
-        const lProj = mat4Ortho(-0.9, 0.9, -0.9, 0.9, 0.5, 6.5);
+        mat4LookAtInto(lView, [lx, ly, lz], [0, sceneCfg.shadowCenterY, 0]);
+        const sExt = sceneCfg.shadowHalfExtent;
+        const lProj = mat4Ortho(-sExt, sExt, -sExt, sExt, 0.4, 6.5);
         this.lightViewProj = new Float32Array(16);
         mat4MulInto(this.lightViewProj, lProj, lView);
 
         this.shadowTex = this.device.createTexture({
             label: "shadowMap",
-            size: [1024, 1024],
+            size: [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE],
             format: "depth32float",
             usage:
                 GPUTextureUsage.RENDER_ATTACHMENT |
@@ -425,6 +535,7 @@ export class SquishyBallRenderer {
             layout: pipelines.pTether.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.renderUniformBuf } },
+                { binding: 3, resource: { buffer: solver.posBuf } },
             ],
         });
 
@@ -433,11 +544,10 @@ export class SquishyBallRenderer {
         this.ub[36] = this.lightDir[0];
         this.ub[37] = this.lightDir[1];
         this.ub[38] = this.lightDir[2];
-        this.ub[39] = 0;
+        this.ub[39] = 1.0 / SHADOW_MAP_SIZE;
         this.ub[52] = BALL_LIN[0];
         this.ub[53] = BALL_LIN[1];
         this.ub[54] = BALL_LIN[2];
-        this.ub[55] = 1;
     }
 
     private ensureAttachments(width: number, height: number): void {
@@ -482,9 +592,12 @@ export class SquishyBallRenderer {
 
         const ce = Math.cos(camera.elevation);
         const eye = this.eyeScratch;
-        eye[0] = camera.target[0] + camera.distance * ce * Math.sin(camera.azimuth);
-        eye[1] = camera.target[1] + camera.distance * Math.sin(camera.elevation);
-        eye[2] = camera.target[2] + camera.distance * ce * Math.cos(camera.azimuth);
+        eye[0] =
+            camera.target[0] + camera.distance * ce * Math.sin(camera.azimuth);
+        eye[1] =
+            camera.target[1] + camera.distance * Math.sin(camera.elevation);
+        eye[2] =
+            camera.target[2] + camera.distance * ce * Math.cos(camera.azimuth);
 
         mat4LookAtInto(this.viewMat, eye, camera.target);
         mat4PerspectiveInto(
@@ -498,6 +611,7 @@ export class SquishyBallRenderer {
 
         const theme = isDark ? THEME_DARK : THEME_LIGHT;
         const ub = this.ub;
+        const u32 = this.ubU32;
         ub.set(this.viewProjMat, 0);
 
         ub[32] = eye[0];
@@ -520,37 +634,46 @@ export class SquishyBallRenderer {
         ub[50] = theme.gridLin[2];
         ub[51] = theme.gridLin[3];
 
-        ub[56] = this.grabAnchor[0];
-        ub[57] = this.grabAnchor[1];
-        ub[58] = this.grabAnchor[2];
-        ub[59] = this.solver.grab.active ? 1 : 0;
+        ub[55] = isDark ? 1 : 0;
 
-        ub[60] = this.solver.grab.target[0];
-        ub[61] = this.solver.grab.target[1];
-        ub[62] = this.solver.grab.target[2];
-        ub[63] = isDark ? 1 : 0;
+        ub[56] = this.solver.grab.target[0];
+        ub[57] = this.solver.grab.target[1];
+        ub[58] = this.solver.grab.target[2];
+        ub[59] = this.solver.grab.active ? 1 : 0;
 
         if (this.solver.scene === "cloth") {
             const angle = sphereAngle(
                 this.solver.stepCount * this.solver.params.timestep,
             );
-            ub[64] = CLOTH_GRID;
-            ub[65] = Math.cos(angle);
-            ub[66] = Math.sin(angle);
-            ub[67] = GROUND_SIDE / 2;
-        } else if (this.solver.scene === "manipulation") {
-            ub[64] = -1;
-            ub[65] = 0;
-            ub[66] = 0;
+            u32[60] = 1;
+            u32[61] = CLOTH_GRID;
+            u32[62] = this.solver.grab.vertex;
+            u32[63] = 0;
+            ub[64] = Math.cos(angle);
+            ub[65] = Math.sin(angle);
+            ub[66] = CLOTH_GROUND_SIDE / 2;
             ub[67] = 0;
-        } else {
-            ub[64] = 0;
+        } else if (this.solver.scene === "manipulation") {
+            u32[60] = 2;
+            u32[61] = 0;
+            u32[62] = this.solver.grab.vertex;
+            u32[63] = 0;
+            ub[64] = 1;
             ub[65] = 0;
-            ub[66] = 0;
+            ub[66] = 1.5;
+            ub[67] = TABLE_TOP_Y;
+        } else {
+            u32[60] = 0;
+            u32[61] = 0;
+            u32[62] = this.solver.grab.vertex;
+            u32[63] = 0;
+            ub[64] = 1;
+            ub[65] = 0;
+            ub[66] = 1.5;
             ub[67] = 0;
         }
 
-        this.device.queue.writeBuffer(this.renderUniformBuf, 0, ub);
+        this.device.queue.writeBuffer(this.renderUniformBuf, 0, this.uniformAB);
 
         const encoder = this.device.createCommandEncoder({
             label: "render_frame",
@@ -656,6 +779,7 @@ export class SquishyBallRenderer {
             this.isThinShell ? this.bgSurfaceDouble : this.bgSurfaceBack,
         );
         mainPass.setVertexBuffer(0, this.renderVertsBuf);
+        mainPass.setVertexBuffer(1, this.restVertsBuf);
         mainPass.setIndexBuffer(this.solver.surfaceFacesLocalBuf, "uint32");
         mainPass.drawIndexed(indexCount);
 
@@ -666,6 +790,7 @@ export class SquishyBallRenderer {
                 mainPass.setBindGroup(0, this.bgSurfaceBack);
             }
             mainPass.setVertexBuffer(0, this.bodyMesh.vertices);
+            mainPass.setVertexBuffer(1, this.bodyMesh.vertices);
             mainPass.setIndexBuffer(this.bodyMesh.indices, "uint16");
             mainPass.drawIndexed(
                 this.bodyMesh.count,
@@ -676,7 +801,10 @@ export class SquishyBallRenderer {
             );
         }
 
-        if (this.solver.grab.active) {
+        if (
+            this.solver.grab.active &&
+            this.solver.grab.vertex < this.solver.mesh.vertexCount
+        ) {
             mainPass.setPipeline(p.pTether);
             mainPass.setBindGroup(0, this.bgTether);
             mainPass.draw(2);
@@ -695,6 +823,7 @@ export class SquishyBallRenderer {
         this.normUniformBuf.destroy();
         this.faceNormalsBuf.destroy();
         this.renderVertsBuf.destroy();
+        this.restVertsBuf.destroy();
         this.renderUniformBuf.destroy();
         this.context.unconfigure();
     }

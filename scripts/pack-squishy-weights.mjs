@@ -4,10 +4,10 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import {
     packDenseWeights,
     WEIGHT_OFFSETS,
-} from "../src/content/papers/nedo/squishy-ball/assets.ts";
+} from "../src/content/papers/nedo/simulation/assets.ts";
 
 const assets = new URL(
-    "../src/content/papers/nedo/squishy-ball/assets/",
+    "../src/content/papers/nedo/simulation/assets/",
     import.meta.url,
 );
 const source = gunzipSync(readFileSync(new URL("weights_9d.nedo", assets)));

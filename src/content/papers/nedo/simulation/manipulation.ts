@@ -1,14 +1,10 @@
 // Interactive T-shirt folding scene ("Manipulation") on a centered tabletop.
-// Tabletop contact is resolved analytically in WGSL; only the resampled garment
-// mesh is loaded from assets/manipulation.nedo.
+// Tabletop contact is resolved analytically in WGSL; the resampled garment
+// mesh is loaded from assets/manipulation_{2k,3k,4k}.nedo.
 
 import { fetchGzippedBinary } from "./assets";
-import { buildShell } from "./cloth-mesh";
-
-export const TABLE_HALF_X = 0.4;
-export const TABLE_HALF_Y = 0.1;
-export const TABLE_HALF_Z = 0.4;
-export const TABLE_TOP_Y = TABLE_HALF_Y * 2;
+import { TABLE_HALF_X, TABLE_HALF_Z, TABLE_TOP_Y } from "./scenes";
+import { buildShell } from "./shell-mesh";
 
 function buildTableMesh() {
     const hx = TABLE_HALF_X;
@@ -141,6 +137,7 @@ export async function loadManipulation(url: string, signal?: AbortSignal) {
     const bending = 0.001 * Math.sqrt(verts / 6436);
 
     return {
+        scene: "manipulation" as const,
         ...buildShell(rest, triangles, bending),
         table: buildTableMesh(),
     };

@@ -1,11 +1,11 @@
 import {
+    CLOTH_CLEARANCE,
+    CLOTH_GAP,
     CLOTH_GRID,
     CLOTH_LAYERS,
     CLOTH_SIDE,
-    CLOTH_GAP,
-    CLOTH_CLEARANCE,
     SPHERE_RADIUS,
-} from "./cloth-scene";
+} from "./scenes";
 import { buildIcosphere } from "./icosphere";
 import { buildGraphCSR, buildSurfaceTopology } from "./mesh";
 
@@ -39,6 +39,7 @@ export function buildLayeredCloth() {
         }
     }
     return {
+        scene: "cloth" as const,
         ...buildShell(restPositions, faces, 0.003),
         sphere: buildIcosphere(SPHERE_RADIUS, 3),
     };

@@ -89,7 +89,7 @@ export function float32ToFloat16Bits(src: Float32Array): Uint16Array {
             out[i] = sign | 0x7c00;
         } else if (exp >= -14) {
             const halfFrac = (frac + 0x1000) >>> 13;
-            out[i] = sign | ((exp + 15) << 10) + halfFrac;
+            out[i] = sign | (((exp + 15) << 10) + halfFrac);
         } else if (exp >= -24) {
             const shift = -14 - exp;
             const mant = (0x800000 | frac) >>> (shift + 13);

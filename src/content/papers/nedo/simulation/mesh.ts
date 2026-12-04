@@ -4,6 +4,7 @@
 import type { RawMeshAsset } from "./assets";
 
 export interface BuiltTetMesh {
+    scene: "ball";
     vertexCount: number;
     tetCount: number;
     surfaceVertexCount: number;
@@ -285,6 +286,7 @@ export function buildTetMesh(
         surfaceFacesGlobal[offset++] = hOrig2[slot];
     }
     return {
+        scene: "ball",
         vertexCount: N,
         tetCount: T,
         restPositions: pos,

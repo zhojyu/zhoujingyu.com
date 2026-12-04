@@ -2,7 +2,11 @@
 // Contact queries use an exact analytic sphere in WGSL, so no triangle BVH is needed.
 export function buildIcosphere(radius: number, subdivisions: number) {
     const phi = (1 + Math.sqrt(5)) / 2;
-    const unit = (x: number, y: number, z: number): [number, number, number] => {
+    const unit = (
+        x: number,
+        y: number,
+        z: number,
+    ): [number, number, number] => {
         const length = Math.hypot(x, y, z);
         return [x / length, y / length, z / length];
     };
@@ -51,7 +55,8 @@ export function buildIcosphere(radius: number, subdivisions: number) {
         if (cached !== undefined) return cached;
         const p = vertices[a];
         const q = vertices[b];
-        const id = vertices.push(unit(p[0] + q[0], p[1] + q[1], p[2] + q[2])) - 1;
+        const id =
+            vertices.push(unit(p[0] + q[0], p[1] + q[1], p[2] + q[2])) - 1;
         midpoints.set(key, id);
         return id;
     };

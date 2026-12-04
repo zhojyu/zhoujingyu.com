@@ -1,0 +1,904 @@
+---
+import { DEFAULT_SIM_PARAMS } from "./solver";
+import {
+    CLOTH_END_TIME,
+    CLOTH_GRID,
+    MANIP_DEFAULT_RES,
+    SCENE_CONFIGS,
+    type SimScene,
+    SPIN_DURATION,
+    SPIN_START,
+} from "./scenes";
+import ballMeshUrl from "./assets/ball_2k.nedo?url";
+import halfWeightsUrl from "./assets/weights_9d_f16.nedo?url";
+import manip2kAssetUrl from "./assets/manipulation_2k.nedo?url";
+import manip3kAssetUrl from "./assets/manipulation_3k.nedo?url";
+import manip4kAssetUrl from "./assets/manipulation_4k.nedo?url";
+import weightsAssetUrl from "./assets/weights_9d.nedo?url";
+
+interface Props {
+    scene?: SimScene;
+}
+
+const { scene = "ball" } = Astro.props;
+const config = SCENE_CONFIGS[scene];
+const isManipulation = scene === "manipulation";
+const isClothSphere = scene === "cloth";
+const isBall = scene === "ball";
+const defaultPull = config.defaultMode === "pull";
+
+const iterationsDefault = DEFAULT_SIM_PARAMS.iterations;
+const dampingDefault = DEFAULT_SIM_PARAMS.damping;
+const meshUrl = isManipulation
+    ? manip3kAssetUrl
+    : isBall
+      ? ballMeshUrl
+      : undefined;
+
+const dampingOptions = [
+    ["off", "Off"],
+    ["minimal", "Min"],
+    ["low", "Low"],
+    ["medium", "Med"],
+    ["high", "High"],
+] as const;
+
+const manipResOptions = [
+    ["2k", "2K", manip2kAssetUrl],
+    ["3k", "3K", manip3kAssetUrl],
+    ["4k", "4K", manip4kAssetUrl],
+] as const;
+
+const youngModulusOptions = [
+    [30000, "30 kPa"],
+    [100000, "100 kPa"],
+    [300000, "300 kPa"],
+] as const;
+---
+
+<figure class="sim-figure">
+    <div
+        class="sim-card"
+        data-nedo-demo={scene}
+        data-mesh-url={meshUrl}
+        data-mesh-default={isManipulation ? MANIP_DEFAULT_RES : undefined}
+        data-weights-url={weightsAssetUrl}
+        data-half-weights-url={halfWeightsUrl}
+    >
+        <div class="sim-stage">
+            <canvas
+                class="sim-canvas"
+                data-role="canvas"
+                data-cursor={config.defaultMode}
+                aria-label={config.ariaLabel}></canvas>
+
+            <div class="hud-bar">
+                <div class="hud-pill hud-telemetry" aria-live="polite">
+                    <span
+                        class="hud-dot"
+                        data-role="hud-dot"
+                        data-state="loading"
+                        aria-hidden="true"></span>
+                    <span class="hud-time" data-role="hud-time">t = 0.00 s</span
+                    >
+                    <span class="hud-sep" aria-hidden="true">·</span>
+                    <span class="hud-perf" data-role="hud-perf">WebGPU</span>
+                </div>
+
+                <div class="hud-actions">
+                    <div
+                        class="hud-segmented"
+                        role="group"
+                        aria-label="Interaction mode"
+                    >
+                        <button
+                            type="button"
+                            class:list={[
+                                "hud-seg-btn",
+                                { "is-active": !defaultPull },
+                            ]}
+                            data-mode="orbit"
+                            aria-pressed={!defaultPull}
+                            title="Drag to orbit camera (or right-click drag anytime)"
+                        >
+                            Orbit
+                        </button>
+                        <button
+                            type="button"
+                            class:list={[
+                                "hud-seg-btn",
+                                { "is-active": defaultPull },
+                            ]}
+                            data-mode="pull"
+                            aria-pressed={defaultPull}
+                            title={config.pullTitle}
+                        >
+                            Pull
+                        </button>
+                    </div>
+                    <div
+                        class="hud-icon-group"
+                        role="group"
+                        aria-label="Camera view"
+                    >
+                        <button
+                            type="button"
+                            class="hud-icon-btn"
+                            data-action="zoom-out"
+                            aria-label="Zoom out"
+                            title="Zoom out"
+                        >
+                            −
+                        </button>
+                        <button
+                            type="button"
+                            class="hud-icon-btn"
+                            data-action="zoom-in"
+                            aria-label="Zoom in"
+                            title="Zoom in"
+                        >
+                            +
+                        </button>
+                        <button
+                            type="button"
+                            class="hud-icon-btn hud-icon-reset"
+                            data-action="reset-view"
+                            aria-label="Reset camera view"
+                            title="Reset view (or double-click canvas)"
+                        >
+                            Reset view
+                        </button>
+                    </div>
+                    <div class="hud-icon-group">
+                        <button
+                            type="button"
+                            class="hud-icon-btn hud-icon-reset"
+                            data-action="fullscreen"
+                            title="Toggle full screen (the address bar link reopens it)"
+                        >
+                            <span class="fs-enter">Full screen</span>
+                            <span class="fs-exit">Exit full screen</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sim-overlay" data-role="overlay">
+                <div class="overlay-inner">
+                    <span class="spinner" aria-hidden="true"></span>
+                    <span data-role="overlay-text">Initializing WebGPU…</span>
+                </div>
+            </div>
+
+            <div class="sim-fallback" data-role="fallback" hidden>
+                <p class="fallback-title">WebGPU Required</p>
+                <p class="fallback-body" data-role="fallback-reason">
+                    This live simulation runs directly on your GPU via WebGPU.
+                </p>
+            </div>
+        </div>
+
+        <div class="sim-controls">
+            <div class="ctrl-group ctrl-playback">
+                <button
+                    type="button"
+                    class="ctrl-btn ctrl-btn--primary"
+                    data-action="toggle-play"
+                    aria-pressed="true"
+                    disabled
+                >
+                    Pause
+                </button>
+                <button
+                    type="button"
+                    class="ctrl-btn"
+                    data-action="step"
+                    disabled
+                >
+                    Step
+                </button>
+                <button
+                    type="button"
+                    class="ctrl-btn"
+                    data-action="reset"
+                    disabled
+                >
+                    {config.resetLabel}
+                </button>
+            </div>
+
+            <div class="ctrl-params">
+                <div class="ctrl-param">
+                    <span class="ctrl-label">Iterations</span>
+                    <div
+                        class="segmented"
+                        role="group"
+                        aria-label="NeDO iterations per timestep"
+                    >
+                        {
+                            [5, 10, 20, 30].map((iterations) => (
+                                <button
+                                    type="button"
+                                    class:list={[
+                                        "seg-btn",
+                                        {
+                                            "is-active":
+                                                iterations ===
+                                                iterationsDefault,
+                                        },
+                                    ]}
+                                    data-iters={iterations}
+                                    aria-pressed={
+                                        iterations === iterationsDefault
+                                    }
+                                >
+                                    {iterations}
+                                </button>
+                            ))
+                        }
+                    </div>
+                </div>
+                <div class="ctrl-param">
+                    <span class="ctrl-label">Damping</span>
+                    <div
+                        class="segmented"
+                        role="group"
+                        aria-label="Simulation damping"
+                    >
+                        {
+                            dampingOptions.map(([value, label]) => (
+                                <button
+                                    type="button"
+                                    class:list={[
+                                        "seg-btn",
+                                        {
+                                            "is-active":
+                                                value === dampingDefault,
+                                        },
+                                    ]}
+                                    data-damping={value}
+                                    aria-pressed={value === dampingDefault}
+                                >
+                                    {label}
+                                </button>
+                            ))
+                        }
+                    </div>
+                </div>
+                {
+                    isManipulation && (
+                        <div class="ctrl-param">
+                            <span class="ctrl-label">Mesh</span>
+                            <div
+                                class="segmented"
+                                role="group"
+                                aria-label="T-shirt mesh resolution"
+                            >
+                                {manipResOptions.map(([value, label, url]) => (
+                                    <button
+                                        type="button"
+                                        class:list={[
+                                            "seg-btn",
+                                            {
+                                                "is-active":
+                                                    value === MANIP_DEFAULT_RES,
+                                            },
+                                        ]}
+                                        data-mesh-res={value}
+                                        data-mesh-url={url}
+                                        aria-pressed={
+                                            value === MANIP_DEFAULT_RES
+                                        }
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    )
+                }
+                {
+                    isBall && (
+                        <div class="ctrl-param">
+                            <span class="ctrl-label">Stiffness (E)</span>
+                            <div
+                                class="segmented"
+                                role="group"
+                                aria-label="Young's modulus"
+                            >
+                                {youngModulusOptions.map(([value, label]) => (
+                                    <button
+                                        type="button"
+                                        class:list={[
+                                            "seg-btn",
+                                            {
+                                                "is-active":
+                                                    value ===
+                                                    DEFAULT_SIM_PARAMS.youngModulus,
+                                            },
+                                        ]}
+                                        data-young={value}
+                                        aria-pressed={
+                                            value ===
+                                            DEFAULT_SIM_PARAMS.youngModulus
+                                        }
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    )
+                }
+            </div>
+        </div>
+
+        <dl class="sim-stats" aria-label="Simulation diagnostics">
+            <div class="stat-item">
+                <dt>Mesh</dt>
+                <dd data-role="stat-mesh">{config.initialMeshStat}</dd>
+            </div>
+            <div class="stat-item">
+                <dt>Network</dt>
+                <dd>114K params · 9D GNN</dd>
+            </div>
+            <div class="stat-item">
+                <dt>Self-contact</dt>
+                <dd data-role="stat-contacts">VT 0 · EE 0</dd>
+            </div>
+            <div class="stat-item">
+                <dt>Grad RMS</dt>
+                <dd data-role="stat-residual">—</dd>
+            </div>
+            <div class="stat-item">
+                <dt>{config.motionStatLabel}</dt>
+                <dd data-role="stat-motion">{config.initialMotionStat}</dd>
+            </div>
+            <div class="stat-item">
+                <dt>Device</dt>
+                <dd data-role="stat-gpu">WebGPU</dd>
+            </div>
+        </dl>
+    </div>
+
+    <figcaption>
+        {
+            isManipulation && (
+                <>
+                    <strong>Manipulation.</strong> A resampled T-shirt
+                    (selectable 2K / 3K / 4K vertices, default 3,000 vertices
+                    and 5,887 triangles) rests on a tabletop for interactive
+                    folding on your GPU. Drag any part of the garment directly
+                    in <em>Pull</em> mode to lift, drape, and fold it with
+                    penetration-free self-contact; drag empty space (or
+                    right-click / switch to <em>Orbit</em>) to inspect from any
+                    angle.
+                </>
+            )
+        }
+        {
+            isClothSphere && (
+                <>
+                    <strong>Cloth Sphere.</strong> Three aligned 1.1 m square
+                    sheets drop onto a sphere of radius 0.2 m. The sphere starts
+                    turning at {SPIN_START} s, completes one revolution at{" "}
+                    {SPIN_START + SPIN_DURATION} s, and holds until{" "}
+                    {CLOTH_END_TIME} s. Each sheet uses a {CLOTH_GRID} ×{" "}
+                    {CLOTH_GRID} grid, with an initial gap of 8 mm between
+                    layers. Drag to orbit or use <em>Pull</em> to lift a sheet.
+                </>
+            )
+        }
+        {
+            isBall && (
+                <>
+                    <strong>Live in-browser NeDO simulation on WebGPU.</strong>{" "}
+                    The exact 114K-parameter optimizer—trained unsupervised
+                    solely on single-layer cloth—runs directly on your GPU
+                    without retraining to simulate a resampled volumetric
+                    squishy ball (2,068 vertices, 5,863 Stable Neo-Hookean
+                    tetrahedra, <em>E</em> = 100 kPa, Δ<em>t</em> = 1/300 s,{" "}
+                    {iterationsDefault} NeDO iterations per step by default,
+                    incremental DAT with dynamic self-contact). Drag to orbit,
+                    switch to <em>Pull</em> (or hold <kbd>Shift</kbd>) to
+                    stretch the ball, and adjust iterations, damping, or
+                    stiffness in real time.
+                </>
+            )
+        }
+    </figcaption>
+</figure>
+
+<style>
+    .sim-figure {
+        margin: 0;
+    }
+
+    .sim-card {
+        border: 1px solid var(--border);
+        border-radius: 0.75rem;
+        background: light-dark(oklch(98.5% 0 0), oklch(22.5% 0 0));
+        overflow: hidden;
+    }
+
+    .sim-stage {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        min-height: 18rem;
+        max-height: 36rem;
+        background: light-dark(#f4f1ea, #1d1e20);
+        overflow: hidden;
+    }
+
+    @media (width >= 40rem) {
+        .sim-stage {
+            aspect-ratio: 16 / 10;
+        }
+    }
+
+    .fs-exit,
+    :global([data-fullscreen]) .fs-enter {
+        display: none;
+    }
+
+    :global([data-fullscreen]) .fs-exit {
+        display: inline;
+    }
+
+    :global([data-fullscreen]) .sim-figure,
+    :global([data-fullscreen]) .sim-card {
+        display: flex;
+        flex: 1;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+    }
+
+    :global([data-fullscreen]) .sim-stage {
+        flex: 1;
+        aspect-ratio: auto;
+        min-height: 12rem;
+        max-height: none;
+    }
+
+    :global([data-fullscreen]) .sim-figure figcaption {
+        display: none;
+    }
+
+    .sim-canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+    }
+
+    .sim-canvas[data-cursor="orbit"] {
+        cursor: grab;
+    }
+
+    .sim-canvas[data-cursor="orbit"].is-dragging {
+        cursor: grabbing;
+    }
+
+    .sim-canvas[data-cursor="pull"] {
+        cursor: crosshair;
+    }
+
+    .hud-pill,
+    .hud-segmented,
+    .hud-icon-group {
+        background: light-dark(rgb(255 255 255 / 76%), rgb(28 28 32 / 74%));
+        backdrop-filter: blur(14px) saturate(160%);
+        -webkit-backdrop-filter: blur(14px) saturate(160%);
+        border: 1px solid light-dark(rgb(0 0 0 / 8%), rgb(255 255 255 / 12%));
+        border-radius: 999px;
+        box-shadow: 0 1px 4px rgb(0 0 0 / 6%);
+    }
+
+    .hud-bar {
+        position: absolute;
+        top: 0.75rem;
+        left: 0.75rem;
+        right: 0.75rem;
+        z-index: 2;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        pointer-events: none;
+    }
+
+    .hud-telemetry {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.35rem 0.7rem;
+        color: var(--text-strong);
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        line-height: 1.2;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        pointer-events: auto;
+    }
+
+    .hud-sep,
+    .hud-perf {
+        color: var(--text-dim);
+    }
+
+    @media (width < 32rem) {
+        .hud-sep,
+        .hud-perf {
+            display: none;
+        }
+    }
+
+    .hud-dot {
+        width: 0.45rem;
+        height: 0.45rem;
+        border-radius: 999px;
+        background: oklch(65% 0.16 145);
+        flex-shrink: 0;
+        transition: background-color 180ms ease;
+    }
+
+    .hud-dot[data-state="paused"] {
+        background: var(--text-dim);
+    }
+
+    .hud-dot[data-state="loading"] {
+        background: oklch(70% 0.15 70);
+    }
+
+    .hud-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 0.375rem;
+        pointer-events: auto;
+    }
+
+    .hud-segmented,
+    .hud-icon-group {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.1875rem;
+        gap: 0.125rem;
+    }
+
+    .hud-seg-btn,
+    .hud-icon-btn {
+        height: 1.625rem;
+        padding: 0 0.55rem;
+        border-radius: 999px;
+        color: var(--text-muted);
+        font-size: 0.75rem;
+        font-weight: 500;
+        line-height: 1;
+        cursor: pointer;
+        transition:
+            transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+            background-color 150ms ease,
+            color 150ms ease;
+    }
+
+    .hud-icon-btn {
+        min-width: 1.625rem;
+        padding: 0 0.45rem;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .hud-icon-reset {
+        padding: 0 0.55rem;
+    }
+
+    .hud-seg-btn.is-active {
+        background: var(--text-strong);
+        color: var(--bg);
+    }
+
+    .hud-seg-btn:active,
+    .hud-icon-btn:active,
+    .ctrl-btn:active,
+    .seg-btn:active {
+        transform: scale(0.97);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+        .hud-seg-btn:not(.is-active):hover,
+        .hud-icon-btn:hover {
+            background: light-dark(rgb(0 0 0 / 6%), rgb(255 255 255 / 10%));
+            color: var(--text-strong);
+        }
+    }
+
+    .sim-overlay,
+    .sim-fallback {
+        position: absolute;
+        inset: 0;
+        z-index: 3;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 1.5rem;
+        text-align: center;
+        background: light-dark(rgb(244 241 234 / 88%), rgb(29 30 32 / 88%));
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        transition: opacity 220ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+
+    .sim-overlay.is-hidden {
+        opacity: 0;
+        pointer-events: none;
+    }
+
+    .sim-overlay[hidden],
+    .sim-fallback[hidden] {
+        display: none;
+    }
+
+    .overlay-inner {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.625rem;
+        color: var(--text-strong);
+        font-size: 0.875rem;
+        font-weight: 500;
+    }
+
+    .spinner {
+        width: 1rem;
+        height: 1rem;
+        border: 2px solid var(--border-strong);
+        border-top-color: var(--text-strong);
+        border-radius: 999px;
+        animation: sim-spin 650ms linear infinite;
+    }
+
+    @keyframes sim-spin {
+        to {
+            transform: rotate(360deg);
+        }
+    }
+
+    .fallback-title {
+        margin: 0;
+        color: var(--text-strong);
+        font-size: 1rem;
+        font-weight: 600;
+    }
+
+    .fallback-body {
+        max-width: 28rem;
+        margin: 0.4rem 0 0;
+        color: var(--text-muted);
+        font-size: 0.875rem;
+        line-height: 1.55;
+    }
+
+    .sim-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem 1rem;
+        padding: 0.75rem 1rem;
+        border-top: 1px solid var(--border);
+    }
+
+    .ctrl-group,
+    .ctrl-params,
+    .ctrl-param {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+    }
+
+    .ctrl-params {
+        gap: 0.625rem 1.25rem;
+    }
+
+    .ctrl-label {
+        color: var(--text-dim);
+        font-size: 0.75rem;
+        font-weight: 500;
+        letter-spacing: 0.01em;
+    }
+
+    .ctrl-btn {
+        height: 2rem;
+        padding: 0 0.85rem;
+        border: 1px solid var(--border-strong);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--text-strong);
+        font-size: 0.8125rem;
+        font-weight: 500;
+        line-height: 1;
+        cursor: pointer;
+        transition:
+            transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+            background-color 150ms ease,
+            border-color 150ms ease,
+            opacity 150ms ease;
+    }
+
+    .ctrl-btn--primary {
+        border-color: var(--text-strong);
+        background: var(--text-strong);
+        color: var(--bg);
+    }
+
+    .ctrl-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+        transform: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+        .ctrl-btn:not(:disabled):not(.ctrl-btn--primary):hover {
+            background: light-dark(oklch(94% 0 0), oklch(29% 0 0));
+        }
+
+        .ctrl-btn--primary:not(:disabled):hover {
+            opacity: 0.88;
+        }
+    }
+
+    .segmented {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.1875rem;
+        gap: 0.125rem;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: light-dark(oklch(95.5% 0 0), oklch(19% 0 0));
+    }
+
+    .seg-btn {
+        height: 1.625rem;
+        padding: 0 0.6rem;
+        border-radius: 999px;
+        color: var(--text-muted);
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        font-weight: 500;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+        transition:
+            transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+            background-color 150ms ease,
+            color 150ms ease;
+    }
+
+    .seg-btn.is-active {
+        background: var(--bg);
+        color: var(--text-strong);
+        box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+        .seg-btn:not(.is-active):hover {
+            color: var(--text-strong);
+        }
+    }
+
+    .hud-seg-btn:focus-visible,
+    .hud-icon-btn:focus-visible,
+    .ctrl-btn:focus-visible,
+    .seg-btn:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+    }
+
+    .sim-stats {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.625rem 1.25rem;
+        margin: 0;
+        padding: 0.675rem 1rem;
+        border-top: 1px solid var(--border);
+        background: light-dark(oklch(97% 0 0), oklch(20% 0 0));
+    }
+
+    @media (width >= 36rem) {
+        .sim-stats {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+    }
+
+    .stat-item {
+        display: flex;
+        flex-direction: column;
+        gap: 0.1rem;
+        min-width: 0;
+    }
+
+    .stat-item dt {
+        color: var(--text-dim);
+        font-size: 0.6875rem;
+        font-weight: 500;
+        letter-spacing: 0.02em;
+        line-height: 1.25;
+    }
+
+    .stat-item dd {
+        margin: 0;
+        color: var(--text-strong);
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        line-height: 1.3;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .sim-figure figcaption {
+        width: min(100%, var(--content-width));
+        margin: 0.75rem auto 0;
+        color: var(--text-muted);
+        font-size: 0.875rem;
+        line-height: 1.6;
+        text-align: left;
+        text-wrap: pretty;
+    }
+
+    @media (width >= 40rem) {
+        .sim-figure figcaption {
+            font-size: 0.9375rem;
+        }
+    }
+
+    .sim-figure figcaption strong {
+        color: var(--text-strong);
+        font-weight: 600;
+    }
+
+    .sim-figure figcaption kbd {
+        padding: 0.05em 0.35em;
+        border: 1px solid var(--border-strong);
+        border-radius: 0.25rem;
+        background: var(--code-bg);
+        font-family: var(--font-mono);
+        font-size: 0.82em;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .spinner {
+            animation-duration: 1.8s;
+        }
+        .hud-seg-btn,
+        .hud-icon-btn,
+        .ctrl-btn,
+        .seg-btn,
+        .sim-overlay {
+            transition: opacity 150ms ease;
+        }
+        .hud-seg-btn:active,
+        .hud-icon-btn:active,
+        .ctrl-btn:active,
+        .seg-btn:active {
+            transform: none;
+        }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+        .hud-pill,
+        .hud-segmented,
+        .hud-icon-group {
+            background: var(--bg);
+            backdrop-filter: none;
+            -webkit-backdrop-filter: none;
+        }
+    }
+</style>

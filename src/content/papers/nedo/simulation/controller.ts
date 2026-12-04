@@ -1,24 +1,26 @@
 // Interactive UI controller for the WebGPU NeDO simulations.
 // Uses a shared GPUDevice + async pipeline/asset caches for near-instant tab
-// switching, 2-in-flight GPU pipelining, damped camera orbit/zoom, and
-// freeform Pull interaction (default mode for Manipulation shirt folding).
+// switching, 2-in-flight GPU pipelining, frame-rate-independent damped camera
+// orbit/zoom, and freeform Pull interaction.
 
 import type { WeightsAsset } from "./assets";
-import { CLOTH_END_TIME, sphereAngle } from "./cloth-scene";
 import {
     getCachedSceneMesh,
     getCachedWeights,
     getSharedGPUContext,
 } from "./gpu-context";
-import { TABLE_TOP_Y } from "./manipulation";
+import { SimulationRenderer, unprojectRay } from "./renderer";
 import {
     type CameraState,
-    DEFAULT_CAMERA,
-    SquishyBallRenderer,
-    unprojectRay,
-} from "./renderer";
-import type { SimScene } from "./shaders/physics";
-import type { DampingPreset, SimParams, SquishyBallSolver } from "./solver";
+    type InteractionMode,
+    MANIP_DEFAULT_RES,
+    MAX_PULL_SPEED,
+    parseSimScene,
+    SCENE_CONFIGS,
+    sphereAngle,
+    TABLE_TOP_Y,
+} from "./scenes";
+import type { DampingPreset, NedoSolver, SimParams } from "./solver";
 
 export interface DemoMountOptions {
     root: HTMLElement;
@@ -27,25 +29,18 @@ export interface DemoMountOptions {
     halfWeightsUrl?: string;
 }
 
-type InteractionMode = "orbit" | "pull";
-
-export function mountSquishyBallDemo({
+export function mountSimulationDemo({
     root,
     meshUrl,
     weightsUrl,
     halfWeightsUrl,
 }: DemoMountOptions): () => void {
-    const rawScene = root.dataset.nedoDemo;
-    const scene: SimScene =
-        rawScene === "manipulation"
-            ? "manipulation"
-            : rawScene === "cloth"
-              ? "cloth"
-              : "ball";
-    const manip = scene === "manipulation";
-    const layered = scene === "cloth";
-    const cloth = layered || manip;
-    const endTime = layered ? CLOTH_END_TIME : Infinity;
+    const scene = parseSimScene(root.dataset.nedoDemo);
+    const config = SCENE_CONFIGS[scene];
+    const isManipulation = scene === "manipulation";
+    const isClothSphere = scene === "cloth";
+    const isShell = config.isShell;
+    const endTime = config.endTime;
 
     const canvas = root.querySelector<HTMLCanvasElement>(
         "[data-role='canvas']",
@@ -94,13 +89,14 @@ export function mountSquishyBallDemo({
     const youngButtons = Array.from(
         root.querySelectorAll<HTMLButtonElement>("[data-young]"),
     );
+
     const meshResUrls: Record<string, string | undefined> = {};
     for (const btn of meshResButtons) {
         if (btn.dataset.meshRes && btn.dataset.meshUrl) {
             meshResUrls[btn.dataset.meshRes] = btn.dataset.meshUrl;
         }
     }
-    let activeMeshRes = root.dataset.meshDefault || "3k";
+    let activeMeshRes = root.dataset.meshDefault || MANIP_DEFAULT_RES;
 
     const hudDot = root.querySelector<HTMLElement>("[data-role='hud-dot']")!;
     const hudTime = root.querySelector<HTMLElement>("[data-role='hud-time']")!;
@@ -124,39 +120,22 @@ export function mountSquishyBallDemo({
     let userPaused = false;
     let pausedAtEnd = false;
     let singleStepRequested = false;
-    let mode: InteractionMode = manip ? "pull" : "orbit";
+    let mode: InteractionMode = config.defaultMode;
 
-    let solver: SquishyBallSolver | null = null;
-    let renderer: SquishyBallRenderer | null = null;
+    let solver: NedoSolver | null = null;
+    let renderer: SimulationRenderer | null = null;
     let device: GPUDevice | null = null;
     let canvasFormat: GPUTextureFormat | null = null;
     let loadedWeights: WeightsAsset | null = null;
-    let solverCtor: (typeof import("./solver"))["SquishyBallSolver"] | null =
-        null;
+    let solverCtor: (typeof import("./solver"))["NedoSolver"] | null = null;
     let swapping = false;
     let swapGeneration = 0;
     let activeSwap: Promise<void> | null = null;
     let simLoopPromise: Promise<void> | null = null;
     let pullPickPromise: Promise<void> | null = null;
 
-    // Camera state with critically damped smoothing
-    const home: CameraState = manip
-        ? {
-              ...DEFAULT_CAMERA,
-              target: [0, 0.22, 0],
-              distance: 1.62,
-              elevation: 0.72,
-              azimuth: Math.PI - 0.12,
-          }
-        : layered
-          ? {
-                ...DEFAULT_CAMERA,
-                target: [0, 0.29, 0],
-                distance: 2.32,
-                elevation: Math.atan2(1.2, Math.hypot(2, 3)),
-                azimuth: Math.atan2(2, 3),
-            }
-          : DEFAULT_CAMERA;
+    // Camera state with frame-rate-independent exponential smoothing
+    const home: CameraState = config.camera;
     const cam: CameraState = {
         ...home,
         target: [...home.target],
@@ -165,6 +144,7 @@ export function mountSquishyBallDemo({
         ...home,
         target: [...home.target],
     };
+    let lastRenderTimestamp = 0;
 
     const darkMql = window.matchMedia("(prefers-color-scheme: dark)");
     let isDark = darkMql.matches;
@@ -182,20 +162,18 @@ export function mountSquishyBallDemo({
     let chunkSize = 10;
     let emaMsPerIter = 0;
     let lastDoneTime = 0;
-    let perfWindowStart = 0;
-    let perfWindowSteps = 0;
     let nextDiagnosticTime = 0;
     let nextHudTime = 0;
-    let emaStepsPerSec = 0;
     let rafId = 0;
 
     // Pointer interaction state (orbit or pull)
     let activePointerId: number | null = null;
-    let activeDragKind: "orbit" | "pull" | null = null;
+    let activeDragKind: InteractionMode | null = null;
     let lastPx = 0;
     let lastPy = 0;
     let pullDepth = 1.5;
     let pullStart: [number, number, number] = [0, TABLE_TOP_Y, 0];
+    let desiredPullTarget: [number, number, number] = [0, TABLE_TOP_Y, 0];
     let pullPicking = false;
 
     let failed = false;
@@ -287,6 +265,12 @@ export function mountSquishyBallDemo({
         }
     };
 
+    const resetPerfCounters = () => {
+        lastDoneTime = 0;
+        nextDiagnosticTime = 0;
+        nextHudTime = 0;
+    };
+
     const setMeshRes = (nextRes: string) => {
         const nextUrl = meshResUrls[nextRes];
         if (!nextUrl || destroyed || failed) return;
@@ -356,7 +340,7 @@ export function mountSquishyBallDemo({
                     await device!.popErrorScope();
                     return;
                 }
-                const nextRenderer = await SquishyBallRenderer.create(
+                const nextRenderer = await SimulationRenderer.create(
                     canvas,
                     nextSolver,
                     canvasFormat!,
@@ -394,13 +378,8 @@ export function mountSquishyBallDemo({
                 firstStepChecked = false;
                 singleStepRequested = false;
                 pausedAtEnd = false;
-                lastDoneTime = 0;
-                perfWindowStart = 0;
-                perfWindowSteps = 0;
-                nextDiagnosticTime = 0;
-                nextHudTime = 0;
-                emaStepsPerSec = 0;
                 emaMsPerIter = 0;
+                resetPerfCounters();
 
                 if (statMesh) {
                     statMesh.textContent = `${builtMesh.vertexCount.toLocaleString()} verts · ${builtMesh.surfaceFaceCount.toLocaleString()} tris`;
@@ -440,13 +419,9 @@ export function mountSquishyBallDemo({
         const simSec = solver.stepCount * solver.params.timestep;
         hudTime.textContent = `t = ${simSec.toFixed(2)} s`;
         if (emaMsPerIter > 0) {
-            const sps =
-                emaStepsPerSec > 0
-                    ? `${emaStepsPerSec.toFixed(1)} steps/s`
-                    : `${emaMsPerIter.toFixed(1)} ms/it`;
-            // Frame time: GPU wall time to solve one simulation time step.
-            const frameMs = emaMsPerIter * solver.params.iterations;
-            hudPerf.textContent = `${sps} · ${frameMs.toFixed(frameMs < 10 ? 2 : 1)} ms/frame`;
+            // Step time: estimated GPU wall time to solve one simulation timestep (Δt = 1/300 s).
+            const stepMs = emaMsPerIter * solver.params.iterations;
+            hudPerf.textContent = `${stepMs.toFixed(stepMs < 10 ? 2 : 1)} ms/step`;
         }
         const vtStr =
             d.vtPairs >= 1000
@@ -459,9 +434,9 @@ export function mountSquishyBallDemo({
         statContacts.textContent = `VT ${vtStr} · EE ${eeStr}`;
         statResidual.textContent =
             d.gradRms > 0 ? d.gradRms.toExponential(2) : "—";
-        statMotion.textContent = manip
+        statMotion.textContent = isManipulation
             ? `${d.maxSpeed.toFixed(2)} m/s`
-            : layered
+            : isClothSphere
               ? `${Math.round((sphereAngle(simSec) * 180) / Math.PI)}° / 360°`
               : String(d.invertedTets);
     };
@@ -476,7 +451,7 @@ export function mountSquishyBallDemo({
             canvasH = h;
             canvas.width = w;
             canvas.height = h;
-            if (cloth) {
+            if (isShell) {
                 // Reserve enough horizontal space for all corners on narrow screens.
                 cam.fovY =
                     2 *
@@ -514,37 +489,36 @@ export function mountSquishyBallDemo({
             overlayText.textContent = "Loading mesh & 9D NeDO weights…";
             const initRes = activeMeshRes;
             const initialMeshUrl =
-                (manip && meshResUrls[initRes]) || meshUrl;
-            const [
-                builtMesh,
-                weights,
-                { DEFAULT_SIM_PARAMS, SquishyBallSolver },
-            ] = await Promise.all([
-                getCachedSceneMesh(scene, initialMeshUrl),
-                getCachedWeights(
-                    ctx.useF16 && halfWeightsUrl ? halfWeightsUrl : weightsUrl,
-                ),
-                import("./solver"),
-            ]);
+                (isManipulation && meshResUrls[initRes]) || meshUrl;
+            const [builtMesh, weights, { DEFAULT_SIM_PARAMS, NedoSolver }] =
+                await Promise.all([
+                    getCachedSceneMesh(scene, initialMeshUrl),
+                    getCachedWeights(
+                        ctx.useF16 && halfWeightsUrl
+                            ? halfWeightsUrl
+                            : weightsUrl,
+                    ),
+                    import("./solver"),
+                ]);
             if (destroyed) return;
             loadedWeights = weights;
-            solverCtor = SquishyBallSolver;
+            solverCtor = NedoSolver;
 
             if (statMesh) {
-                statMesh.textContent = `${builtMesh.vertexCount.toLocaleString()} verts · ${cloth ? builtMesh.surfaceFaceCount.toLocaleString() + " tris" : builtMesh.tetCount.toLocaleString() + " tets"}`;
+                statMesh.textContent = `${builtMesh.vertexCount.toLocaleString()} verts · ${isShell ? builtMesh.surfaceFaceCount.toLocaleString() + " tris" : builtMesh.tetCount.toLocaleString() + " tets"}`;
             }
 
             overlayText.textContent =
                 "Compiling WGSL compute & render pipelines…";
             device.pushErrorScope("validation");
-            solver = await SquishyBallSolver.create(device, builtMesh, weights);
+            solver = await NedoSolver.create(device, builtMesh, weights);
             if (destroyed) {
                 solver.destroy();
                 solver = null;
                 await device.popErrorScope();
                 return;
             }
-            renderer = await SquishyBallRenderer.create(
+            renderer = await SimulationRenderer.create(
                 canvas,
                 solver,
                 ctx.format,
@@ -580,13 +554,13 @@ export function mountSquishyBallDemo({
 
             playBtn.disabled = false;
             resetBtn.disabled = false;
-            setMode(manip ? "pull" : "orbit");
+            setMode(config.defaultMode);
             setIterations(solver.params.iterations);
             setDamping(solver.params.damping);
             setYoungModulus(DEFAULT_SIM_PARAMS.youngModulus);
             updateMeshResUI(activeMeshRes);
             updateTelemetryUI();
-            if (manip && activeMeshRes !== initRes) {
+            if (isManipulation && activeMeshRes !== initRes) {
                 const pendingRes = activeMeshRes;
                 activeMeshRes = initRes;
                 setMeshRes(pendingRes);
@@ -631,8 +605,7 @@ export function mountSquishyBallDemo({
                 }
 
                 const surfIds = solver.mesh.surfaceIds;
-                const pickRadius = manip ? 0.042 : layered ? 0.032 : 0.025;
-                const pickRadiusSq = pickRadius * pickRadius;
+                const pickRadiusSq = config.pickRadius * config.pickRadius;
                 let bestVert = -1;
                 let bestScore = Infinity;
                 let bestT = 1.5;
@@ -668,17 +641,18 @@ export function mountSquishyBallDemo({
                         gz = pos[bestVert * 3 + 2];
                     pullDepth = bestT;
                     pullStart = [gx, gy, gz];
+                    desiredPullTarget = [gx, gy, gz];
                     solver.grab.active = true;
                     solver.grab.vertex = bestVert;
-                    // Keep total fingertip spring stiffness invariant across 2K/3K/4K vertex densities
-                    solver.grab.stiffness = manip
-                        ? Math.max(5, (15 * 1650) / solver.mesh.vertexCount)
-                        : cloth
-                          ? 8
+                    // Keep total fingertip spring stiffness invariant across 2K/3K/4K vertex densities;
+                    // firm enough to track the speed-capped target crisply without sticky lag.
+                    solver.grab.stiffness = isManipulation
+                        ? Math.max(12, (36 * 1650) / solver.mesh.vertexCount)
+                        : isShell
+                          ? 18
                           : 60;
-                    solver.grab.radius = manip ? 0.018 : cloth ? 0.022 : 0.04;
+                    solver.grab.radius = config.grabRadius;
                     solver.grab.target = [gx, gy, gz];
-                    renderer.grabAnchor = [gx, gy, gz];
                     solver.uploadUniforms();
                     if (lastPx !== clientX || lastPy !== clientY) {
                         updatePullTarget(lastPx, lastPy);
@@ -715,7 +689,7 @@ export function mountSquishyBallDemo({
         let tx: number;
         let ty: number;
         let tz: number;
-        if (manip && ray.dir[1] < -0.18) {
+        if (isManipulation && ray.dir[1] < -0.18) {
             // Intersect the tabletop folding plane and automatically arch upward
             // as you drag across the shirt so sleeves & hems clear the cloth cleanly.
             const baseY = Math.max(pullStart[1], TABLE_TOP_Y + 0.02);
@@ -726,17 +700,25 @@ export function mountSquishyBallDemo({
             const archLift = Math.min(0.075, dragDist * 0.45);
             ty = baseY + archLift;
             const s = (ty - ray.origin[1]) / ray.dir[1];
-            tx = Math.max(-0.55, Math.min(0.55, ray.origin[0] + ray.dir[0] * s));
-            tz = Math.max(-0.55, Math.min(0.55, ray.origin[2] + ray.dir[2] * s));
+            tx = Math.max(
+                -0.55,
+                Math.min(0.55, ray.origin[0] + ray.dir[0] * s),
+            );
+            tz = Math.max(
+                -0.55,
+                Math.min(0.55, ray.origin[2] + ray.dir[2] * s),
+            );
         } else {
             tx = ray.origin[0] + ray.dir[0] * pullDepth;
             tz = ray.origin[2] + ray.dir[2] * pullDepth;
-            const overTable = manip && Math.abs(tx) < 0.44 && Math.abs(tz) < 0.44;
+            const overTable =
+                isManipulation && Math.abs(tx) < 0.44 && Math.abs(tz) < 0.44;
             const minY = overTable ? TABLE_TOP_Y + 0.015 : 0.02;
             ty = Math.max(minY, ray.origin[1] + ray.dir[1] * pullDepth);
         }
-        solver.grab.target = [tx, ty, tz];
-        solver.uploadUniforms();
+        desiredPullTarget[0] = tx;
+        desiredPullTarget[1] = ty;
+        desiredPullTarget[2] = tz;
         requestRender();
     };
 
@@ -802,7 +784,7 @@ export function mountSquishyBallDemo({
         releasePull();
     };
 
-    // Only zoom on Ctrl/Cmd + wheel (pinch-to-zoom on trackpads) so page scrolling is never trapped!
+    // Only zoom on Ctrl/Cmd + wheel (pinch-to-zoom on trackpads) so page scrolling is never trapped.
     const onWheel = (e: WheelEvent) => {
         if (!e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
@@ -853,12 +835,7 @@ export function mountSquishyBallDemo({
         resetGeneration++;
         singleStepRequested = false;
         solver.reset();
-        lastDoneTime = 0;
-        perfWindowStart = 0;
-        perfWindowSteps = 0;
-        nextDiagnosticTime = 0;
-        nextHudTime = 0;
-        emaStepsPerSec = 0;
+        resetPerfCounters();
         requestRender();
         updateTelemetryUI();
         if (pausedAtEnd) {
@@ -909,7 +886,7 @@ export function mountSquishyBallDemo({
         return [btn, fn] as const;
     });
     const meshResHandlers = meshResButtons.map((btn) => {
-        const res = btn.dataset.meshRes ?? "3k";
+        const res = btn.dataset.meshRes ?? MANIP_DEFAULT_RES;
         const fn = () => setMeshRes(res);
         btn.addEventListener("click", fn);
         return [btn, fn] as const;
@@ -973,7 +950,10 @@ export function mountSquishyBallDemo({
         const updatePacing = (meta: BatchMeta) => {
             if (meta.generation !== resetGeneration) return;
             const now = performance.now();
-            const sliceMs = Math.max(0.5, now - Math.max(meta.t0, lastDoneTime));
+            const sliceMs = Math.max(
+                0.5,
+                now - Math.max(meta.t0, lastDoneTime),
+            );
             lastDoneTime = now;
             const msPerIter = sliceMs / Math.max(1, meta.iterationsRun);
             emaMsPerIter =
@@ -985,22 +965,6 @@ export function mountSquishyBallDemo({
                 Math.min(20, Math.round(10 / Math.max(0.15, emaMsPerIter))),
             );
             if (meta.stepsCompleted > 0) {
-                if (perfWindowStart === 0) {
-                    perfWindowStart = now;
-                    perfWindowSteps = 0;
-                } else {
-                    perfWindowSteps += meta.stepsCompleted;
-                    const winMs = now - perfWindowStart;
-                    if (winMs >= 250) {
-                        const sps = (1000 * perfWindowSteps) / winMs;
-                        emaStepsPerSec =
-                            emaStepsPerSec === 0
-                                ? sps
-                                : emaStepsPerSec * 0.6 + sps * 0.4;
-                        perfWindowStart = now;
-                        perfWindowSteps = 0;
-                    }
-                }
                 if (now >= nextHudTime || userPaused) {
                     updateTelemetryUI();
                     nextHudTime = now + 100;
@@ -1066,13 +1030,49 @@ export function mountSquishyBallDemo({
                     : Infinity;
                 const stepsLeft = Math.max(1, endStep - solver.stepCount);
                 const maxSteps =
-                    singleStepRequested || userPaused || solver.needsPerStepUniform
+                    singleStepRequested ||
+                    userPaused ||
+                    solver.needsPerStepUniform
                         ? 1
-                        : Math.min(4, dueSteps, stepsLeft);
+                        : Math.min(
+                              solver.grab.active ? 2 : 4,
+                              dueSteps,
+                              stepsLeft,
+                          );
                 const iterBudget =
                     maxSteps === 1
                         ? Math.min(chunkSize, solver.remainingIterations)
                         : chunkSize;
+
+                // Speed-limit the active pull target in simulation time so rapid mouse
+                // flicks glide smoothly instead of snapping or distorting the cloth.
+                if (solver.grab.active && !solver.isMidStep) {
+                    const gt = solver.grab.target;
+                    const dx = desiredPullTarget[0] - gt[0];
+                    const dy = desiredPullTarget[1] - gt[1];
+                    const dz = desiredPullTarget[2] - gt[2];
+                    const dist = Math.hypot(dx, dy, dz);
+                    if (dist > 1e-6) {
+                        const itersPerStep = Math.max(
+                            1,
+                            Math.round(solver.params.iterations),
+                        );
+                        const plannedSteps = Math.min(
+                            maxSteps,
+                            Math.max(1, Math.floor(iterBudget / itersPerStep)),
+                        );
+                        const maxMove =
+                            MAX_PULL_SPEED *
+                            plannedSteps *
+                            solver.params.timestep;
+                        const t = Math.min(1, maxMove / dist);
+                        solver.setGrabTarget(
+                            gt[0] + dx * t,
+                            gt[1] + dy * t,
+                            gt[2] + dz * t,
+                        );
+                    }
+                }
 
                 const willHitEnd =
                     Number.isFinite(endStep) &&
@@ -1092,7 +1092,10 @@ export function mountSquishyBallDemo({
                 if (stepsCompleted > 0) {
                     if (sample) nextDiagnosticTime = t0 + 250;
                     singleStepRequested = false;
-                    if (Number.isFinite(endStep) && solver.stepCount >= endStep) {
+                    if (
+                        Number.isFinite(endStep) &&
+                        solver.stepCount >= endStep
+                    ) {
                         userPaused = true;
                         pausedAtEnd = true;
                         updatePlayUI();
@@ -1162,7 +1165,7 @@ export function mountSquishyBallDemo({
         }
     }
 
-    function renderFrame() {
+    function renderFrame(timestamp: number) {
         rafId = 0;
         if (
             !renderer ||
@@ -1175,31 +1178,45 @@ export function mountSquishyBallDemo({
         )
             return;
 
-        // Smooth camera damping (critically damped exponential ease)
-        const lerp = 0.22;
+        // Frame-rate-independent exponential camera smoothing (consistent across 60/120 Hz)
+        const dt =
+            lastRenderTimestamp > 0
+                ? Math.min(
+                      0.05,
+                      Math.max(
+                          0.001,
+                          (timestamp - lastRenderTimestamp) * 0.001,
+                      ),
+                  )
+                : 1 / 60;
+        lastRenderTimestamp = timestamp;
+        const alpha = 1 - Math.exp(-15 * dt);
+
         const dAz = camTarget.azimuth - cam.azimuth;
         const dEl = camTarget.elevation - cam.elevation;
         const dDist = camTarget.distance - cam.distance;
+        const dTx = camTarget.target[0] - cam.target[0];
+        const dTy = camTarget.target[1] - cam.target[1];
+        const dTz = camTarget.target[2] - cam.target[2];
         if (
             Math.abs(dAz) > 1e-4 ||
             Math.abs(dEl) > 1e-4 ||
-            Math.abs(dDist) > 1e-4
+            Math.abs(dDist) > 1e-4 ||
+            Math.abs(dTx) > 1e-4 ||
+            Math.abs(dTy) > 1e-4 ||
+            Math.abs(dTz) > 1e-4
         ) {
-            cam.azimuth += dAz * lerp;
-            cam.elevation += dEl * lerp;
-            cam.distance += dDist * lerp;
+            cam.azimuth += dAz * alpha;
+            cam.elevation += dEl * alpha;
+            cam.distance += dDist * alpha;
+            cam.target[0] += dTx * alpha;
+            cam.target[1] += dTy * alpha;
+            cam.target[2] += dTz * alpha;
             requestRender();
+        } else {
+            lastRenderTimestamp = 0;
         }
 
-        // Keep pull tether anchor visually near target while pulling
-        if (solver.grab.active) {
-            renderer.grabAnchor[0] =
-                renderer.grabAnchor[0] * 0.85 + solver.grab.target[0] * 0.15;
-            renderer.grabAnchor[1] =
-                renderer.grabAnchor[1] * 0.85 + solver.grab.target[1] * 0.15;
-            renderer.grabAnchor[2] =
-                renderer.grabAnchor[2] * 0.85 + solver.grab.target[2] * 0.15;
-        }
         renderer.render(cam, canvasW, canvasH, isDark);
     }
 

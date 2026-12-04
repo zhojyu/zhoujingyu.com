@@ -1,14 +1,17 @@
 // WGSL compute shaders for:
 // 1. prepare_step: analytic body contact query (ground box / sphere / tabletop) + inertial target
 // 2. tet_elasticity: Stable Neo-Hookean tetrahedral elasticity (resets contribCount)
-// 3. cloth_energy_vt / cloth_energy_ee: dynamic compact per-vertex contact and friction gradients
-// 4. Gather material and self-contact gradients, then add inertia and external forces
+// 3. self_contact_vt / self_contact_ee: dynamic compact per-vertex contact and friction gradients
+// 4. gather_gradients & vertex_energy_add: gather element + contact gradients, add inertia & external forces
 // 5. finish_step & measure_step: velocity update, position commit, diagnostics
 
-import { TABLE_HALF_X, TABLE_HALF_Y, TABLE_HALF_Z } from "../manipulation";
+import {
+    type SimScene,
+    TABLE_HALF_X,
+    TABLE_HALF_Y,
+    TABLE_HALF_Z,
+} from "../scenes";
 import { GEOMETRY_WGSL, SIM_COMMON_WGSL } from "./geometry";
-
-export type SimScene = "ball" | "cloth" | "manipulation";
 
 export const prepareFinishShader = (scene: SimScene) => /* wgsl */ `
 ${SIM_COMMON_WGSL}
@@ -380,7 +383,7 @@ struct ContactContribution {
 };
 `;
 
-export const CLOTH_ENERGY_WGSL = /* wgsl */ `
+export const SELF_CONTACT_WGSL = /* wgsl */ `
 ${SIM_COMMON_WGSL}
 ${GEOMETRY_WGSL}
 ${CONTACT_CONTRIBUTION_WGSL}
@@ -421,7 +424,7 @@ fn recordContact(vertex: u32, gradient: vec3<f32>) {
 
 // Vertex-Triangle self-contact + friction matching leco/_src/solver/kernels.py cloth_energy (VT branch)
 @compute @workgroup_size(128)
-fn cloth_energy_vt(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn self_contact_vt(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let count = min(atomicLoad(&scalars.vtCount), u.maxVtPairs);
     let stride = nwg.x * 128u;
     var pair = gid.x;
@@ -484,7 +487,7 @@ fn cloth_energy_vt(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
 // Edge-Edge self-contact + friction matching leco/_src/solver/kernels.py cloth_energy (EE branch)
 // Note: directed EE pairs scatter only onto source edge endpoints (v0, v1).
 @compute @workgroup_size(128)
-fn cloth_energy_ee(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn self_contact_ee(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let count = min(atomicLoad(&scalars.eeCount), u.maxEePairs);
     let stride = nwg.x * 128u;
     var pair = gid.x;
@@ -552,24 +555,24 @@ ${CONTACT_CONTRIBUTION_WGSL}
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read> cornerGrad: array<f32>;
-@group(0) @binding(2) var<storage, read> vTetRowPtr: array<u32>;
-@group(0) @binding(3) var<storage, read> vTetCorner: array<u32>;
+@group(0) @binding(2) var<storage, read> vElemRowPtr: array<u32>;
+@group(0) @binding(3) var<storage, read> vElemCorner: array<u32>;
 @group(0) @binding(4) var<storage, read_write> contactHeads: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> grad: array<f32>;
 @group(0) @binding(6) var<storage, read> contributions: array<ContactContribution>;
 
 @compute @workgroup_size(64)
-fn tet_and_cloth_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn gather_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= u.vertexCount) {
         return;
     }
     var g = vec3<f32>(0.0);
-    let begin = vTetRowPtr[i];
-    let end = vTetRowPtr[i + 1u];
+    let begin = vElemRowPtr[i];
+    let end = vElemRowPtr[i + 1u];
     for (var idx = begin; idx < end; idx = idx + 1u) {
-        let tc = vTetCorner[idx];
-        let o = tc * 3u;
+        let ec = vElemCorner[idx];
+        let o = ec * 3u;
         g += vec3<f32>(cornerGrad[o], cornerGrad[o + 1u], cornerGrad[o + 2u]);
     }
     // Both contact dispatches have finished. Detach the list for the next iteration.
@@ -654,7 +657,12 @@ fn addVertexEnergy(i: u32) -> vec3<f32> {
             // pinch directly toward grabTarget so folds can freely rotate 180 deg.
             let targetOffset = select(vec3<f32>(0.0), rDiff, u.tetCount > 0u);
             let pullPt = vec3<f32>(u.grabTargetX, u.grabTargetY, u.grabTargetZ) + targetOffset;
-            let extForce = (u.grabStiffness * w) * (pullPt - xi);
+            let pullDiff = pullPt - xi;
+            let pullDist = length(pullDiff);
+            // Keep spring 100% linear for crisp response; only hard-cap extreme snag stretch
+            let maxPullDisp = select(0.22, 0.35, u.tetCount > 0u);
+            let capScale = select(1.0, maxPullDisp / pullDist, pullDist > maxPullDisp);
+            let extForce = (u.grabStiffness * w * capScale) * pullDiff;
             g -= extForce;
         }
     }

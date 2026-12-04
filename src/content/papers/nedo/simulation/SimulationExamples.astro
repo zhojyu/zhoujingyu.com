@@ -1,11 +1,6 @@
 ---
-import SquishyBallDemo from "./SquishyBallDemo.astro";
-
-const scenes = [
-    { scene: "manipulation", id: "manipulation", label: "Manipulation" },
-    { scene: "cloth", id: "layered-cloth", label: "Cloth Sphere" },
-    { scene: "ball", id: "squishy-ball-heading", label: "Squishy Ball" },
-] as const;
+import SimulationDemo from "./SimulationDemo.astro";
+import { SCENE_TABS } from "./scenes";
 ---
 
 <section
@@ -16,10 +11,11 @@ const scenes = [
     <h2 id="simulation-heading">Interactive WebGPU Simulation</h2>
     <div class="scene-tabs" role="tablist" aria-label="Simulation example">
         {
-            scenes.map(({ id, label }, i) => (
+            SCENE_TABS.map(({ id, legacyIds, label }, i) => (
                 <button
                     type="button"
                     id={id}
+                    data-legacy-ids={legacyIds?.join(",")}
                     role="tab"
                     aria-selected={i === 0}
                     tabindex={i === 0 ? 0 : -1}
@@ -30,9 +26,9 @@ const scenes = [
         }
     </div>
     {
-        scenes.map(({ scene, id }, i) => (
+        SCENE_TABS.map(({ scene, id }, i) => (
             <div role="tabpanel" aria-labelledby={id} hidden={i !== 0}>
-                <SquishyBallDemo scene={scene} />
+                <SimulationDemo scene={scene} />
             </div>
         ))
     }
@@ -48,7 +44,7 @@ const scenes = [
 </script>
 
 <script>
-    import { mountSquishyBallDemo } from "./controller";
+    import { mountSimulationDemo } from "./controller";
 
     for (const gallery of document.querySelectorAll<HTMLElement>(
         "[data-simulation-examples]",
@@ -77,24 +73,35 @@ const scenes = [
                 tab.tabIndex = i === active ? 0 : -1;
                 panels[i].hidden = i !== active;
             });
-            const tab = tabs[active], strip = tab.parentElement!;
+            const tab = tabs[active],
+                strip = tab.parentElement!;
             if (strip.scrollWidth > strip.clientWidth) {
                 // Keep deep links visible without scrolling the rest of the paper.
-                const bounds = strip.getBoundingClientRect(), button = tab.getBoundingClientRect();
-                strip.scrollLeft += Math.min(0, button.left - bounds.left) + Math.max(0, button.right - bounds.right);
+                const bounds = strip.getBoundingClientRect(),
+                    button = tab.getBoundingClientRect();
+                strip.scrollLeft +=
+                    Math.min(0, button.left - bounds.left) +
+                    Math.max(0, button.right - bounds.right);
             }
             const panel = panels[active];
             panel.append(figures[active].cloneNode(true));
             const root = panel.querySelector<HTMLElement>("[data-nedo-demo]")!;
-            dispose = mountSquishyBallDemo({
+            dispose = mountSimulationDemo({
                 root,
                 meshUrl: root.dataset.meshUrl,
                 weightsUrl: root.dataset.weightsUrl!,
                 halfWeightsUrl: root.dataset.halfWeightsUrl,
             });
         }
-        const hashIndex = () =>
-            tabs.findIndex((tab) => "#" + tab.id === location.hash);
+        const hashIndex = () => {
+            const hash = location.hash.slice(1);
+            if (!hash) return -1;
+            return tabs.findIndex(
+                (tab) =>
+                    tab.id === hash ||
+                    (tab.dataset.legacyIds?.split(",").includes(hash) ?? false),
+            );
+        };
         select(Math.max(0, hashIndex()));
         tabs.forEach((tab, i) => {
             tab.addEventListener("click", () => {
@@ -148,7 +155,8 @@ const scenes = [
         }
         gallery.addEventListener("click", (event) => {
             const target = event.target as Element;
-            if (target.closest("[data-action='fullscreen']")) setFull(!isFull());
+            if (target.closest("[data-action='fullscreen']"))
+                setFull(!isFull());
         });
         let wasNative = false;
         document.addEventListener("fullscreenchange", () => {
@@ -157,7 +165,11 @@ const scenes = [
             wasNative = native;
         });
         window.addEventListener("keydown", (event) => {
-            if (event.key === "Escape" && isFull() && !document.fullscreenElement)
+            if (
+                event.key === "Escape" &&
+                isFull() &&
+                !document.fullscreenElement
+            )
                 setFull(false);
         });
         window.addEventListener("hashchange", () => {
